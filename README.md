@@ -3,28 +3,38 @@
 A Java library for running an [eigenwallet](https://github.com/eigenwallet/core) maker (the `asb` daemon) from your own code. It has two layers:
 
 - **`AsbRpcClient`**: a client for the ASB's JSON-RPC API (quote, balances, swaps, withdraw, and so on).
-- **`EigenwalletTradingApi`**: limit orders on top of the ASB, with `sellXmr` / `buyBtc`, `cancel`, `getOpenOrders` and `getOrder`.
+- **`EigenwalletTradingApi`**: limit orders in both directions, with `sellXmr` / `buyBtc` (maker side, through your ASB), `buyXmr` / `sellBtc` (taker side, through a patched `swap` CLI), `cancel`, `getOpenOrders` and `getOrder`.
 
 It is written against eigenwallet **5.2.0** (December 2026). The RPC method names and payloads come from `swap-controller-api/src/lib.rs`, and the config keys from `swap-env/src/config.rs`.
 
-## What eigenwallet can and cannot do
+## How it works
 
-eigenwallet has no order book. Instead, a maker (ASB) offers XMR for BTC at one quote:
+eigenwallet has no order book. There are two roles:
 
-```
-price = reference XMR/BTC price from public exchanges × (1 + ask_spread)
-single swap size between min_buy_btc and max_buy_btc
-```
+- **Maker (ASB).** Always sells XMR for BTC, at one quote:
+  ```
+  price = reference XMR/BTC price from public exchanges × (1 + ask_spread)
+  single swap size between min_buy_btc and max_buy_btc
+  ```
+- **Taker (`swap` CLI / GUI).** Always buys XMR with BTC from a maker of its choice.
 
-This library turns that quote into limit orders. Some limits come from the protocol itself:
+This library builds limit orders on both:
 
-| You want | Possible? | How |
+| You want | Side | How |
 |---|---|---|
-| Sell XMR / buy BTC (limit) | ✅ | `sellXmr(xmr, limit)` or `buyBtc(btc, limit)` |
-| Buy XMR / sell BTC | ❌ | The ASB only ever *sells* XMR. The `swap` CLI lost `buy-xmr` in 3.4.1, so starting a swap as taker only works in the GUI. `buyXmr` / `sellBtc` throw `UnsupportedOperationException`. |
-| Cancel | ✅ | Stops quoting (max swap size 0). Swaps that have already started run to the end. |
-| Open orders | ✅ | Kept by this library in a JSON file and matched against the ASB's swaps. |
-| Several orders at once | ❌ | One ASB has one quote. |
+| Sell XMR / buy BTC | maker (your ASB) | `sellXmr(xmr, limit)` / `buyBtc(btc, limit)`. The ASB's quote is set to your limit. |
+| Buy XMR / sell BTC | taker (patched CLI) | `buyXmr(xmr, limit)` / `sellBtc(btc, limit)`. Runs `swap buy-xmr`, which takes the cheapest maker at or below your limit. |
+| Cancel | both | Maker: stops quoting. Taker: stops the CLI, as long as no maker has been chosen yet. |
+| Open orders | both | Kept in a JSON file, matched against the ASB's swaps and the CLI's log. |
+
+**Buying needs a patched CLI.** eigenwallet removed `buy-xmr` from its CLI in 3.4.1; since then only the GUI can buy. [`taker/`](taker/README.md) has a small patch for eigenwallet 5.2.0 that brings it back without the GUI, and a GitHub Actions workflow that builds it.
+
+Rules per side:
+
+- **One open order per side.** One ASB has one quote, and the swap CLI locks its data directory.
+- **A buy can only be cancelled before a maker is chosen.** After that the swap runs to the end. If it gets stuck, use `refund(orderId)` once the cancel timelock has expired, or `resume(orderId)` if your program was restarted mid-swap.
+
+### Sell orders (maker)
 
 **Every change restarts the ASB.** The ASB reads `min_buy_btc`, `max_buy_btc` and `ask_spread` only on start; no RPC call can change them. During a restart, takers can't reach the ASB for a few minutes (Tor and rendezvous registration). Running swaps are resumed. For this reason, repricing is throttled:
 
@@ -83,15 +93,37 @@ try (EigenwalletTradingApi api = new EigenwalletTradingApi(rpc, config, restarte
 }
 ```
 
+### Buying XMR (taker)
+
+```java
+TakerCli taker = new TakerCli(Path.of("/opt/eigenwallet/swap-patched"), false, null,
+        List.of("tcp://127.0.0.1:50001"));                  // your electrs, or List.of() for public servers
+api.withTaker(taker, "4YourMoneroAddress...");               // or EigenwalletTradingApi.takerOnly(...)
+
+Order buy = api.buyXmr(new BigDecimal("1"), new BigDecimal("0.0042"));  // spend at most 0.0042 BTC
+// once it appears, send the BTC to buy.getDepositAddress() (re-read with api.getOrder(buy.getId()))
+// status: OPEN (waiting for BTC/maker) -> COMPLETING (swap running) -> FILLED or FAILED
+
+api.cancel(buy.getId());       // only while still OPEN
+// api.sellBtc(new BigDecimal("0.01"), new BigDecimal("0.0042"));  // same trade, sized in BTC
+```
+
 Options (swap size defaults, buffer, tolerance, restart interval) are set with `TradingOptions.defaults().with…(…)`. See also `src/test/java/eigenwallet/client/Example.java`.
 
 ### Order life cycle
 
-`NEW` → `OPEN` → `COMPLETING` (target reached, swaps still running) → `FILLED`. `cancel` → `CANCELLED`; swaps that are still running keep being counted. A swap counts as filled once the ASB reports it as complete with BTC redeemed (or the taker punished). Aborted or refunded swaps don't count, and their amount becomes available to the order again.
+**Sell (maker):** `NEW` → `OPEN` → `COMPLETING` (target reached, swaps still running) → `FILLED`.
+- `cancel` → `CANCELLED`. Swaps that are still running keep being counted.
+- A swap counts as filled once the ASB reports it as complete with BTC redeemed (or the taker punished).
+- Aborted or refunded swaps don't count, and their amount becomes available to the order again.
 
-### Taker side
+**Buy (taker):** `OPEN` (waiting for BTC and a maker) → `COMPLETING` (swap running) → `FILLED`, or `FAILED` if the swap ended refunded.
+- `cancel` while `OPEN` → `CANCELLED`. The BTC stays in the CLI's internal wallet; take it out with `TakerCli.withdrawBtc`.
+- The filled XMR amount is computed from the locked BTC and the maker's price.
 
-`TakerCli` wraps the `swap` CLI for swaps you started in the GUI: `history`, `resume`, `cancelAndRefund`, `balance`, `withdrawBtc`. It cannot start a swap. Don't use it while the GUI has the same data directory open.
+### TakerCli directly
+
+`TakerCli.startBuyXmr(...)` returns a `BuyXmrProcess` that reports stage, deposit address, chosen maker, locked amount and final state. `history`/`historyEntries`, `resume`, `cancelAndRefund`, `balance` and `withdrawBtc` are there too. Don't use the CLI while the GUI has the same data directory open.
 
 ## Build
 
