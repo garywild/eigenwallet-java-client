@@ -1,0 +1,254 @@
+package eigenwallet.client.trading;
+
+import eigenwallet.client.AsbConfigFile;
+import eigenwallet.client.AsbRpcClient;
+import eigenwallet.client.FakeAsb;
+import eigenwallet.client.TestConfigs;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.math.BigDecimal;
+import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class EigenwalletTradingApiTest {
+
+    @TempDir
+    Path dir;
+
+    private FakeAsb asb;
+    private AsbConfigFile config;
+    private MutableClock clock;
+    private EigenwalletTradingApi api;
+
+    @BeforeEach
+    void setUp() throws Exception {
+        Path configPath = TestConfigs.write(dir);
+        asb = new FakeAsb(configPath);
+        config = new AsbConfigFile(configPath);
+        clock = new MutableClock(Instant.parse("2026-12-18T10:00:00Z"));
+        api = newApi();
+    }
+
+    private EigenwalletTradingApi newApi() {
+        return new EigenwalletTradingApi(new AsbRpcClient(asb.uri(), FakeAsb.PASSWORD), config, asb::restart,
+                new OrderStore(dir.resolve("orders.json")),
+                TradingOptions.defaults().withRestartWaitTimeout(Duration.ofSeconds(5)), clock);
+    }
+
+    @AfterEach
+    void tearDown() {
+        api.close();
+        asb.close();
+    }
+
+    private static BigDecimal bd(String s) {
+        return new BigDecimal(s);
+    }
+
+    private static void assertNum(String expected, BigDecimal actual) {
+        assertEquals(0, bd(expected).compareTo(actual), "expected " + expected + " but was " + actual);
+    }
+
+    @Test
+    void sellXmrSetsQuoteAtLimitPlusBuffer() {
+        Order order = api.sellXmr(bd("1"), bd("0.0042"));
+
+        assertEquals(OrderStatus.OPEN, order.getStatus());
+        assertNum("0.0042", order.getTargetBtc());
+        assertEquals(1, asb.restarts);
+        // reference 0.0040; target price 0.0042 * 1.003 = 0.0042126 -> spread 0.05315
+        assertNum("0.05315", asb.loaded().askSpread());
+        assertNum("0.0042", asb.loaded().maxBuyBtc());
+        assertNum("0.001", asb.loaded().minBuyBtc());
+        AsbRpcClient.Quote q = api.getQuote();
+        assertTrue(q.price().compareTo(bd("0.0042")) >= 0, "quote " + q.price() + " below limit");
+        assertEquals(List.of(order.getId()), api.getOpenOrders().stream().map(Order::getId).toList());
+    }
+
+    @Test
+    void buyBtcUsesBtcAmountAsTarget() {
+        Order order = api.buyBtc(bd("0.01"), bd("0.0041"), bd("0.002"), bd("0.004"));
+        assertNum("0.01", order.getTargetBtc());
+        assertNum("0.004", asb.loaded().maxBuyBtc());
+        assertNum("0.002", asb.loaded().minBuyBtc());
+    }
+
+    @Test
+    void marketAboveLimitSellsAtMarket() {
+        api.sellXmr(bd("1"), bd("0.0030"));
+        assertNum("0", asb.loaded().askSpread());
+    }
+
+    @Test
+    void fillsShrinkSwapSizeAndCompleteTheOrder() {
+        asb.addSwap("old", 3_000_000, "btc is redeemed", true); // before the order: never counted
+        Order order = api.sellXmr(bd("1"), bd("0.0042"));
+
+        asb.addSwap("s1", 200_000, "btc is locked", false);
+        api.sync();
+        order = api.getOrder(order.getId()).orElseThrow();
+        assertEquals(List.of("s1"), order.getSwapIds());
+        assertEquals(200_000, order.getPendingBtcSats());
+        assertEquals(220_000, order.getRemainingBtcSats());
+        // max swap was 0.0042 > what is left: urgent restart even though one just happened
+        assertNum("0.0022", asb.loaded().maxBuyBtc());
+
+        asb.setSwapState("s1", "btc is redeemed", true);
+        asb.addSwap("s2", 220_000, "xmr is locked", false);
+        api.sync();
+        order = api.getOrder(order.getId()).orElseThrow();
+        assertEquals(200_000, order.getFilledBtcSats());
+        assertEquals(OrderStatus.COMPLETING, order.getStatus());
+        assertNum("0", asb.loaded().maxBuyBtc());
+
+        asb.setSwapState("s2", "btc is redeemed", true);
+        api.sync();
+        order = api.getOrder(order.getId()).orElseThrow();
+        assertEquals(OrderStatus.FILLED, order.getStatus());
+        assertEquals(420_000, order.getFilledBtcSats());
+        assertTrue(order.getFilledXmrPico() > 0);
+        assertTrue(api.getOpenOrders().isEmpty());
+    }
+
+    @Test
+    void abortedSwapFreesItsAmountAgain() {
+        Order order = api.sellXmr(bd("1"), bd("0.0042"));
+        asb.addSwap("s1", 200_000, "btc is locked", false);
+        api.sync();
+        asb.setSwapState("s1", "safely aborted", true);
+        api.sync();
+        order = api.getOrder(order.getId()).orElseThrow();
+        assertEquals(0, order.getFilledBtcSats());
+        assertEquals(0, order.getPendingBtcSats());
+        assertEquals(420_000, order.getRemainingBtcSats());
+        assertEquals(OrderStatus.OPEN, order.getStatus());
+    }
+
+    @Test
+    void cancelStopsQuotingAndIsIdempotent() {
+        Order order = api.sellXmr(bd("1"), bd("0.0042"));
+        asb.addSwap("s1", 100_000, "btc is locked", false);
+
+        Order cancelled = api.cancel(order.getId());
+        assertEquals(OrderStatus.CANCELLED, cancelled.getStatus());
+        assertNum("0", asb.loaded().maxBuyBtc());
+        assertTrue(api.getQuote().isZero());
+        assertEquals(List.of("s1"), cancelled.getSwapIds());
+
+        int restarts = asb.restarts;
+        api.cancel(order.getId());
+        assertEquals(restarts, asb.restarts);
+        assertTrue(api.getOpenOrders().isEmpty());
+
+        // the running swap still finishes and is counted
+        asb.setSwapState("s1", "btc is redeemed", true);
+        api.sync();
+        assertEquals(100_000, api.getOrder(order.getId()).orElseThrow().getFilledBtcSats());
+    }
+
+    @Test
+    void priceDropBelowLimitRepricesImmediately() {
+        api.sellXmr(bd("1"), bd("0.0042"));
+        int restarts = asb.restarts;
+        asb.referencePrice = bd("0.0038"); // quote now 0.0038 * 1.05315 = 0.00400 < limit
+        api.sync();
+        assertEquals(restarts + 1, asb.restarts);
+        assertTrue(api.getQuote().price().compareTo(bd("0.0042")) >= 0);
+    }
+
+    @Test
+    void priceRiseRepricesOnlyAfterTheThrottle() {
+        api.sellXmr(bd("1"), bd("0.0042"));
+        int restarts = asb.restarts;
+        asb.referencePrice = bd("0.0044"); // quote far above target: wanted, not urgent
+        api.sync();
+        assertEquals(restarts, asb.restarts);
+
+        clock.advance(Duration.ofMinutes(16));
+        api.sync();
+        assertEquals(restarts + 1, asb.restarts);
+        assertNum("0", asb.loaded().askSpread()); // market above limit + buffer
+    }
+
+    @Test
+    void onlyOneOpenOrder() {
+        api.sellXmr(bd("1"), bd("0.0042"));
+        assertThrows(IllegalStateException.class, () -> api.sellXmr(bd("1"), bd("0.0043")));
+    }
+
+    @Test
+    void buyingXmrIsNotSupported() {
+        assertThrows(UnsupportedOperationException.class, () -> api.buyXmr(bd("1"), bd("0.004")));
+        assertThrows(UnsupportedOperationException.class, () -> api.sellBtc(bd("0.004"), bd("0.004")));
+    }
+
+    @Test
+    void ordersSurviveARestartOfTheProgram() {
+        Order order = api.sellXmr(bd("1"), bd("0.0042"));
+        EigenwalletTradingApi again = newApi();
+        Order loaded = again.getOrder(order.getId()).orElseThrow();
+        assertEquals(OrderStatus.OPEN, loaded.getStatus());
+        assertEquals(order.getLimitPriceSats(), loaded.getLimitPriceSats());
+        assertEquals(order.getPreexistingSwapIds(), loaded.getPreexistingSwapIds());
+    }
+
+    @Test
+    void tooSmallOrderIsRejected() {
+        assertThrows(IllegalArgumentException.class, () -> api.buyBtc(bd("0.0005"), bd("0.004")));
+    }
+
+    @Test
+    void listenersSeeChanges() {
+        List<Order> seen = new java.util.ArrayList<>();
+        api.addListener(seen::add);
+        Order order = api.sellXmr(bd("1"), bd("0.0042"));
+        assertTrue(seen.stream().anyMatch(o -> o.getStatus() == OrderStatus.OPEN));
+        assertSame(order, seen.get(seen.size() - 1));
+    }
+
+    @Test
+    void spreadIsClampedAtZero() {
+        assertNum("0", EigenwalletTradingApi.spreadFor(bd("0.003"), bd("0.004")));
+        assertNum("0.05", EigenwalletTradingApi.spreadFor(bd("0.0042"), bd("0.004")));
+    }
+
+    static final class MutableClock extends Clock {
+        private Instant now;
+
+        MutableClock(Instant now) {
+            this.now = now;
+        }
+
+        void advance(Duration d) {
+            now = now.plus(d);
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return now;
+        }
+    }
+}
