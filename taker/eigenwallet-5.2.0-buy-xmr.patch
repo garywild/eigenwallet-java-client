@@ -1,5 +1,5 @@
 diff --git a/swap/src/cli/api/request.rs b/swap/src/cli/api/request.rs
-index 072f77d..bb90913 100644
+index 072f77d..934b32a 100644
 --- a/swap/src/cli/api/request.rs
 +++ b/swap/src/cli/api/request.rs
 @@ -1059,6 +1059,66 @@ pub async fn buy_xmr(
@@ -137,7 +137,22 @@ index 072f77d..bb90913 100644
                  let tauri_handle_clone = tauri_handle_for_selection.clone();
                  Box::new(async move {
                      let details = SelectMakerDetails {
-@@ -1300,7 +1386,7 @@ pub async fn buy_xmr(
+@@ -1227,6 +1313,14 @@ pub async fn buy_xmr(
+         return Ok(());
+     };
+ 
++    tracing::info!(
++        %swap_id,
++        %seller_peer_id,
++        btc_lock_amount_sat = tx_lock_amount.to_sat(),
++        price_sat = quote.price.to_sat(),
++        "Swap starting"
++    );
++
+     let accepted_quote_terms = AcceptedQuoteTerms {
+         quoted_price: quote.price,
+         max_offer_difference_to_quote_percent,
+@@ -1300,7 +1394,7 @@ pub async fn buy_xmr(
              } => {
                  match swap_result {
                      Ok(state) => {
@@ -146,7 +161,7 @@ index 072f77d..bb90913 100644
                      }
                      Err(error) => {
                          tracing::error!(%swap_id, "Failed to complete swap: {:#}", error)
-@@ -1390,7 +1476,7 @@ pub async fn resume_swap(
+@@ -1390,7 +1484,7 @@ pub async fn resume_swap(
                  swap_result = bob::run(swap) => {
                      match swap_result {
                          Ok(state) => {
