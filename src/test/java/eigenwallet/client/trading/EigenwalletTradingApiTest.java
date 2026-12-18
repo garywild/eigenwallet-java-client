@@ -190,9 +190,9 @@ class EigenwalletTradingApiTest {
     }
 
     @Test
-    void buyingXmrIsNotSupported() {
-        assertThrows(UnsupportedOperationException.class, () -> api.buyXmr(bd("1"), bd("0.004")));
-        assertThrows(UnsupportedOperationException.class, () -> api.sellBtc(bd("0.004"), bd("0.004")));
+    void buyingXmrNeedsTheTakerCli() {
+        assertThrows(IllegalStateException.class, () -> api.buyXmr(bd("1"), bd("0.004")));
+        assertThrows(IllegalStateException.class, () -> api.sellBtc(bd("0.004"), bd("0.004")));
     }
 
     @Test

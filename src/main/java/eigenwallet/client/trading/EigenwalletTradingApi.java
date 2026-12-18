@@ -3,7 +3,9 @@ package eigenwallet.client.trading;
 import eigenwallet.client.AsbConfigFile;
 import eigenwallet.client.AsbRestarter;
 import eigenwallet.client.AsbRpcClient;
+import eigenwallet.client.BuyXmrProcess;
 import eigenwallet.client.EigenwalletException;
+import eigenwallet.client.TakerCli;
 import eigenwallet.client.Units;
 
 import java.math.BigDecimal;
@@ -14,6 +16,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -42,12 +45,16 @@ import java.util.function.Consumer;
  *   <li>{@link #cancel} stops quoting (max swap size 0). Swaps that already started run to the end.</li>
  * </ul>
  *
+ * <p>Buying XMR (= selling BTC) runs on the taker side through the <b>patched</b> {@code swap} CLI (see
+ * {@code taker/}), enabled with {@link #withTaker}: {@link #buyXmr} / {@link #sellBtc} start {@code swap buy-xmr},
+ * which waits for BTC at the order's deposit address and then swaps with the cheapest maker at or below your limit.
+ * Such an order can be cancelled until a maker is chosen; after that the swap runs to the end (or is refunded).
+ *
  * <p>Limits of the protocol, not of this class:
  * <ul>
- *   <li>Only selling XMR (= buying BTC) is possible. {@link #buyXmr} and {@link #sellBtc} throw
- *       {@link UnsupportedOperationException}: the ASB is always the XMR seller, and the taker CLI can no longer
- *       start swaps (buy XMR in the GUI).</li>
- *   <li>One ASB has one quote, so only one order can be open at a time.</li>
+ *   <li>The ASB only sells XMR; buying XMR always goes through someone else's ASB (taker side).</li>
+ *   <li>One ASB has one quote, so only one sell order can be open at a time. One buy order at a time, too,
+ *       because the swap CLI locks its data directory.</li>
  *   <li>The ASB reads its settings only on start, so each change means a restart (takers can't reach it for a
  *       few minutes). Repricing is therefore throttled; between repricings the quote follows the market, and
  *       {@link TradingOptions#spreadBuffer()} keeps a margin above your limit.</li>
@@ -71,18 +78,40 @@ public class EigenwalletTradingApi implements AutoCloseable {
     private Instant lastRestart = Instant.EPOCH;
     private ScheduledExecutorService scheduler;
 
+    private TakerCli taker;
+    private String defaultReceiveAddress;
+    private final Map<UUID, BuyXmrProcess> takerProcesses = new ConcurrentHashMap<>();
+
     public EigenwalletTradingApi(AsbRpcClient rpc, AsbConfigFile config, AsbRestarter restarter, OrderStore store) {
         this(rpc, config, restarter, store, TradingOptions.defaults(), Clock.systemUTC());
     }
 
     public EigenwalletTradingApi(AsbRpcClient rpc, AsbConfigFile config, AsbRestarter restarter, OrderStore store,
                                  TradingOptions options, Clock clock) {
-        this.rpc = Objects.requireNonNull(rpc);
-        this.config = Objects.requireNonNull(config);
-        this.restarter = Objects.requireNonNull(restarter);
+        // rpc, config and restarter may be null when you only buy XMR (see takerOnly)
+        this.rpc = rpc;
+        this.config = config;
+        this.restarter = restarter;
         this.store = Objects.requireNonNull(store);
         this.options = Objects.requireNonNull(options);
         this.clock = Objects.requireNonNull(clock);
+    }
+
+    /** An API that only buys XMR (taker side), without an ASB of your own. */
+    public static EigenwalletTradingApi takerOnly(TakerCli taker, String moneroReceiveAddress, OrderStore store) {
+        return new EigenwalletTradingApi(null, null, null, store, TradingOptions.defaults(), Clock.systemUTC())
+                .withTaker(taker, moneroReceiveAddress);
+    }
+
+    /**
+     * Enables {@link #buyXmr} and {@link #sellBtc} through the patched {@code swap} CLI.
+     *
+     * @param moneroReceiveAddress default address for the bought XMR
+     */
+    public synchronized EigenwalletTradingApi withTaker(TakerCli taker, String moneroReceiveAddress) {
+        this.taker = Objects.requireNonNull(taker);
+        this.defaultReceiveAddress = moneroReceiveAddress;
+        return this;
     }
 
     /** The underlying ASB RPC client, for balances, swaps, withdrawals and so on. */
@@ -125,21 +154,171 @@ public class EigenwalletTradingApi implements AutoCloseable {
     }
 
     /**
-     * Not possible with eigenwallet: the ASB only sells XMR, and the {@code swap} CLI can no longer start swaps.
-     * Buy XMR in the eigenwallet GUI, or use Haveno or BasicSwap for this direction.
+     * Buy about {@code xmrAmount} XMR at {@code limitPrice} BTC per XMR or less (taker side, needs
+     * {@link #withTaker}). Spends at most {@code xmrAmount * limitPrice} BTC; at a lower price you get more XMR
+     * for that BTC. Send the BTC to the order's {@link Order#getDepositAddress() deposit address} once it appears.
      */
     public Order buyXmr(BigDecimal xmrAmount, BigDecimal limitPrice) {
-        throw new UnsupportedOperationException("eigenwallet cannot buy XMR through an API: the ASB only sells XMR "
-                + "and the swap CLI no longer starts swaps (removed in 3.4.1). Use the GUI, Haveno or BasicSwap.");
+        return buyXmr(xmrAmount, limitPrice, defaultReceiveAddress);
     }
 
-    /** Same trade as {@link #buyXmr}; not possible with eigenwallet. */
+    /** As {@link #buyXmr(BigDecimal, BigDecimal)}, with the XMR going to {@code moneroReceiveAddress}. */
+    public Order buyXmr(BigDecimal xmrAmount, BigDecimal limitPrice, String moneroReceiveAddress) {
+        requirePositive(xmrAmount, "xmrAmount");
+        requirePositive(limitPrice, "limitPrice");
+        return placeTaker(xmrAmount.multiply(limitPrice, MC), limitPrice, moneroReceiveAddress);
+    }
+
+    /**
+     * Sell {@code btcAmount} BTC for XMR at {@code limitPrice} BTC per XMR or less (taker side, needs
+     * {@link #withTaker}). Same trade as {@link #buyXmr}, sized in BTC.
+     */
     public Order sellBtc(BigDecimal btcAmount, BigDecimal limitPrice) {
-        return buyXmr(null, limitPrice);
+        return sellBtc(btcAmount, limitPrice, defaultReceiveAddress);
+    }
+
+    /** As {@link #sellBtc(BigDecimal, BigDecimal)}, with the XMR going to {@code moneroReceiveAddress}. */
+    public Order sellBtc(BigDecimal btcAmount, BigDecimal limitPrice, String moneroReceiveAddress) {
+        requirePositive(btcAmount, "btcAmount");
+        requirePositive(limitPrice, "limitPrice");
+        return placeTaker(btcAmount, limitPrice, moneroReceiveAddress);
+    }
+
+    private synchronized Order placeTaker(BigDecimal maxBtc, BigDecimal limitPrice, String receiveAddress) {
+        if (taker == null) {
+            throw new IllegalStateException("Buying XMR needs the patched swap CLI: call withTaker(...) first");
+        }
+        if (receiveAddress == null || receiveAddress.isBlank()) {
+            throw new IllegalArgumentException("A Monero receive address is required");
+        }
+        Optional<Order> open = store.all().stream()
+                .filter(o -> o.getSide() == OrderSide.BUY_XMR && o.isOpen()).findFirst();
+        if (open.isPresent()) {
+            throw new IllegalStateException("The swap CLI runs one buy at a time. Order " + open.get().getId()
+                    + " is still open.");
+        }
+        Instant now = clock.instant();
+        BigDecimal btc = maxBtc.setScale(8, RoundingMode.DOWN);
+        Order order = new Order(UUID.randomUUID(), OrderSide.BUY_XMR, Units.btcToSats(btc),
+                Units.btcToSats(limitPrice), 0, 0, now);
+        order.setReceiveAddress(receiveAddress);
+        order.setStatus(OrderStatus.OPEN);
+        order.setMessage("Starting swap CLI");
+        save(order);
+
+        BuyXmrProcess process;
+        try {
+            process = taker.startBuyXmr(TakerCli.BuyXmrRequest.of(receiveAddress, limitPrice, btc));
+        } catch (RuntimeException e) {
+            order.setStatus(OrderStatus.FAILED);
+            order.setMessage(e.getMessage());
+            save(order);
+            throw e;
+        }
+        takerProcesses.put(order.getId(), process);
+        UUID id = order.getId();
+        process.addListener(p -> onTakerUpdate(id, p));
+        return order;
+    }
+
+    private synchronized void onTakerUpdate(UUID orderId, BuyXmrProcess p) {
+        Order order = store.get(orderId).orElse(null);
+        if (order == null) {
+            return;
+        }
+        applyTakerState(order, p);
+        save(order);
+    }
+
+    /** Copies what the swap CLI reported into the order. */
+    static void applyTakerState(Order order, BuyXmrProcess p) {
+        if (p.getSwapId() != null) {
+            order.setTakerSwapId(p.getSwapId());
+        }
+        if (p.getDepositAddress() != null) {
+            order.setDepositAddress(p.getDepositAddress());
+        }
+        boolean cancelled = order.getStatus() == OrderStatus.CANCELLED;
+        switch (p.getStage()) {
+            case STARTING -> order.setMessage("Starting swap CLI");
+            case WAITING -> order.setMessage("Waiting for BTC at " + p.getDepositAddress()
+                    + " and a maker at or below the limit");
+            case SWAPPING -> {
+                order.setStatus(OrderStatus.COMPLETING);
+                order.setPendingBtcSats(p.getLockedBtcSats());
+                order.setMessage("Swapping with " + p.getMakerPeerId() + " at "
+                        + Units.satsToBtc(p.getPriceSats()) + " BTC/XMR");
+            }
+            case FINISHED -> {
+                order.setPendingBtcSats(0);
+                if (p.isSuccessful()) {
+                    order.setStatus(OrderStatus.FILLED);
+                    order.setFilledBtcSats(p.getLockedBtcSats());
+                    order.setFilledXmrPico(xmrFor(p.getLockedBtcSats(), p.getPriceSats()));
+                    order.setMessage("XMR received (" + p.getFinalState() + ")");
+                } else {
+                    order.setStatus(OrderStatus.FAILED);
+                    order.setMessage("Swap ended as: " + p.getFinalState());
+                }
+            }
+            case FAILED -> {
+                if (cancelled) {
+                    order.setMessage("Cancelled; any BTC stays in the swap CLI's internal wallet");
+                } else if (order.getStatus() == OrderStatus.COMPLETING) {
+                    order.setMessage(p.getError()); // swap was running: resume it
+                } else {
+                    order.setStatus(OrderStatus.FAILED);
+                    order.setMessage(p.getError());
+                }
+            }
+        }
+    }
+
+    /** XMR (piconero) for {@code btcSats} at {@code priceSats} per XMR. */
+    static long xmrFor(long btcSats, long priceSats) {
+        if (priceSats <= 0) {
+            return 0;
+        }
+        return BigDecimal.valueOf(btcSats).movePointRight(12)
+                .divide(BigDecimal.valueOf(priceSats), 0, RoundingMode.DOWN).longValueExact();
+    }
+
+    /** The running {@code swap buy-xmr} of a buy order, if it was started by this program instance. */
+    public Optional<BuyXmrProcess> getTakerProcess(UUID orderId) {
+        return Optional.ofNullable(takerProcesses.get(orderId));
+    }
+
+    /**
+     * For a buy order whose swap is stuck: publish the cancel and refund transactions so the BTC comes back.
+     * Only works once the swap's cancel timelock has expired.
+     */
+    public String refund(UUID orderId) {
+        Order order = store.get(orderId).orElseThrow(() -> new IllegalArgumentException("Unknown order " + orderId));
+        if (order.getSide() != OrderSide.BUY_XMR || order.getTakerSwapId() == null) {
+            throw new IllegalStateException("Order " + orderId + " has no taker swap to refund");
+        }
+        return requireTaker().cancelAndRefund(UUID.fromString(order.getTakerSwapId()));
+    }
+
+    /** For a buy order whose swap CLI stopped mid-swap: run the swap to the end (blocks). */
+    public String resume(UUID orderId) {
+        Order order = store.get(orderId).orElseThrow(() -> new IllegalArgumentException("Unknown order " + orderId));
+        if (order.getSide() != OrderSide.BUY_XMR || order.getTakerSwapId() == null) {
+            throw new IllegalStateException("Order " + orderId + " has no taker swap to resume");
+        }
+        return requireTaker().resume(UUID.fromString(order.getTakerSwapId()));
+    }
+
+    private TakerCli requireTaker() {
+        if (taker == null) {
+            throw new IllegalStateException("No swap CLI configured: call withTaker(...) first");
+        }
+        return taker;
     }
 
     private synchronized Order place(BigDecimal targetBtc, BigDecimal limitPrice, BigDecimal minSwapBtc,
                                      BigDecimal maxSwapBtc) {
+        requireMaker();
         requirePositive(minSwapBtc, "minSwapBtc");
         requirePositive(maxSwapBtc, "maxSwapBtc");
         if (minSwapBtc.compareTo(maxSwapBtc) > 0) {
@@ -191,6 +370,9 @@ public class EigenwalletTradingApi implements AutoCloseable {
         if (!order.isOpen()) {
             return order; // idempotent: already filled, cancelled or failed
         }
+        if (order.getSide() == OrderSide.BUY_XMR) {
+            return cancelTaker(order);
+        }
         Map<String, AsbRpcClient.Swap> before = swapsById();
         attachAndCount(order, before, true);
 
@@ -202,6 +384,21 @@ public class EigenwalletTradingApi implements AutoCloseable {
             // a swap may have started between the first look and the restart
             attachAndCount(order, swapsById(), true);
             save(order);
+        }
+        return order;
+    }
+
+    private Order cancelTaker(Order order) {
+        if (order.getStatus() == OrderStatus.COMPLETING) {
+            throw new IllegalStateException("The swap of order " + order.getId() + " is already running and "
+                    + "cannot be cancelled. If it gets stuck, call refund() once the cancel timelock has expired.");
+        }
+        order.setStatus(OrderStatus.CANCELLED);
+        order.setMessage("Cancelled; any BTC stays in the swap CLI's internal wallet");
+        save(order);
+        BuyXmrProcess process = takerProcesses.get(order.getId());
+        if (process != null) {
+            process.cancel();
         }
         return order;
     }
@@ -222,11 +419,13 @@ public class EigenwalletTradingApi implements AutoCloseable {
 
     /** The quote the ASB currently serves. */
     public AsbRpcClient.Quote getQuote() {
+        requireMaker();
         return rpc.getCurrentQuote();
     }
 
     /** Stops the ASB quoting without any order (max swap size 0), for example when you are not trading. */
     public synchronized void stopQuoting() {
+        requireMaker();
         AsbConfigFile.MakerSettings current = config.read();
         AsbConfigFile.MakerSettings paused =
                 new AsbConfigFile.MakerSettings(BigDecimal.ZERO, BigDecimal.ZERO, current.askSpread());
@@ -240,9 +439,16 @@ public class EigenwalletTradingApi implements AutoCloseable {
      * reprices when needed and stops quoting once the order is filled.
      */
     public synchronized void sync() {
+        syncTakerOrders();
+        if (rpc == null) {
+            return;
+        }
         Map<String, AsbRpcClient.Swap> swaps = swapsById();
 
         for (Order order : store.all()) {
+            if (order.getSide() != OrderSide.SELL_XMR) {
+                continue;
+            }
             boolean tracking = order.isOpen()
                     || (order.getStatus() == OrderStatus.CANCELLED && order.getPendingBtcSats() > 0);
             if (!tracking) {
@@ -281,6 +487,61 @@ public class EigenwalletTradingApi implements AutoCloseable {
         }
     }
 
+    /**
+     * Buy orders whose swap CLI is not running in this program (for example after a restart of your program):
+     * read their state from the CLI's history.
+     */
+    private void syncTakerOrders() {
+        if (taker == null) {
+            return;
+        }
+        List<Order> orphaned = store.all().stream()
+                .filter(o -> o.getSide() == OrderSide.BUY_XMR && o.isOpen())
+                .filter(o -> !takerProcesses.containsKey(o.getId())
+                        || !takerProcesses.get(o.getId()).isAlive())
+                .toList();
+        if (orphaned.isEmpty()) {
+            return;
+        }
+        List<TakerCli.HistoryEntry> history;
+        try {
+            history = taker.historyEntries();
+        } catch (EigenwalletException e) {
+            LOG.log(System.Logger.Level.WARNING, "Cannot read swap CLI history", e);
+            return;
+        }
+        for (Order order : orphaned) {
+            if (order.getTakerSwapId() == null) {
+                if (!takerProcesses.containsKey(order.getId())) {
+                    order.setStatus(OrderStatus.CANCELLED);
+                    order.setMessage("Swap CLI no longer running and no swap was started");
+                    save(order);
+                }
+                continue;
+            }
+            history.stream().filter(h -> h.swapId().equals(order.getTakerSwapId())).findFirst().ifPresent(h -> {
+                String state = h.state();
+                if (state.contains("xmr is redeemed")) {
+                    order.setStatus(OrderStatus.FILLED);
+                    if (order.getFilledBtcSats() == 0) {
+                        order.setFilledBtcSats(order.getPendingBtcSats());
+                    }
+                    order.setPendingBtcSats(0);
+                    order.setMessage("XMR received (" + state + ")");
+                    save(order);
+                } else if (state.contains("refunded") || state.contains("punished") || state.contains("amnesty")) {
+                    order.setStatus(OrderStatus.FAILED);
+                    order.setPendingBtcSats(0);
+                    order.setMessage("Swap ended as: " + state);
+                    save(order);
+                } else {
+                    order.setMessage("Swap CLI not running; swap is at '" + state + "'. Call resume(orderId).");
+                    store.save(order);
+                }
+            });
+        }
+    }
+
     /** Runs {@link #sync()} every {@code interval} on a background thread. */
     public synchronized void start(Duration interval) {
         if (scheduler != null) {
@@ -300,6 +561,10 @@ public class EigenwalletTradingApi implements AutoCloseable {
         }, 0, interval.toMillis(), TimeUnit.MILLISECONDS);
     }
 
+    /**
+     * Stops the background sync. Running {@code swap buy-xmr} processes keep running (a swap must not be
+     * interrupted); cancel buy orders first if you want them stopped.
+     */
     @Override
     public synchronized void close() {
         if (scheduler != null) {
@@ -311,7 +576,14 @@ public class EigenwalletTradingApi implements AutoCloseable {
     // ================================================================ internals
 
     private Optional<Order> liveOrder() {
-        return store.all().stream().filter(Order::isOpen).findFirst();
+        return store.all().stream().filter(o -> o.getSide() == OrderSide.SELL_XMR && o.isOpen()).findFirst();
+    }
+
+    private void requireMaker() {
+        if (rpc == null || config == null || restarter == null) {
+            throw new IllegalStateException("Selling XMR needs an ASB: construct the API with an AsbRpcClient, "
+                    + "AsbConfigFile and AsbRestarter");
+        }
     }
 
     private Map<String, AsbRpcClient.Swap> swapsById() {

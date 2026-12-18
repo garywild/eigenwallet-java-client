@@ -25,9 +25,9 @@ public class Order {
     private Instant createdAt;
     private Instant updatedAt;
 
-    /** BTC to receive in total. */
+    /** SELL_XMR: BTC to receive in total. BUY_XMR: most BTC to spend. */
     private long targetBtcSats;
-    /** Lowest acceptable price, satoshis per XMR. */
+    /** SELL_XMR: lowest acceptable price. BUY_XMR: highest acceptable price. Satoshis per XMR. */
     private long limitPriceSats;
     /** Smallest and largest single swap, in satoshis. */
     private long minSwapSats;
@@ -41,6 +41,11 @@ public class Order {
     private Set<String> preexistingSwapIds = new LinkedHashSet<>();
     /** Swaps made while this order was live. */
     private List<String> swapIds = new ArrayList<>();
+
+    /** Taker orders: the swap CLI's swap id, BTC deposit address and XMR receive address. */
+    private String takerSwapId;
+    private String depositAddress;
+    private String receiveAddress;
 
     private String message;
 
@@ -217,6 +222,31 @@ public class Order {
         this.swapIds = new ArrayList<>(swapIds);
     }
 
+    public String getTakerSwapId() {
+        return takerSwapId;
+    }
+
+    public void setTakerSwapId(String takerSwapId) {
+        this.takerSwapId = takerSwapId;
+    }
+
+    /** Taker orders: send the BTC for the order here (the swap CLI's internal wallet). */
+    public String getDepositAddress() {
+        return depositAddress;
+    }
+
+    public void setDepositAddress(String depositAddress) {
+        this.depositAddress = depositAddress;
+    }
+
+    public String getReceiveAddress() {
+        return receiveAddress;
+    }
+
+    public void setReceiveAddress(String receiveAddress) {
+        this.receiveAddress = receiveAddress;
+    }
+
     public String getMessage() {
         return message;
     }
@@ -228,7 +258,9 @@ public class Order {
     @Override
     public String toString() {
         return "Order{" + id + " " + side + " " + status
-                + " target=" + getTargetBtc() + " BTC @ >= " + getLimitPrice() + " BTC/XMR"
+                + " target=" + getTargetBtc() + " BTC @ " + (side == OrderSide.BUY_XMR ? "<= " : ">= ")
+                + getLimitPrice() + " BTC/XMR"
+                + (depositAddress != null && status == OrderStatus.OPEN ? " deposit=" + depositAddress : "")
                 + " filled=" + getFilledBtc() + " BTC / " + getFilledXmr() + " XMR"
                 + " pending=" + Units.satsToBtc(pendingBtcSats) + " BTC"
                 + " swaps=" + swapIds.size() + (message != null ? " (" + message + ")" : "") + "}";

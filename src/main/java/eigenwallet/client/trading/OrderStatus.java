@@ -4,9 +4,9 @@ package eigenwallet.client.trading;
 public enum OrderStatus {
     /** Stored, ASB not yet configured. */
     NEW,
-    /** The ASB is quoting for this order. */
+    /** Maker: the ASB is quoting for this order. Taker: waiting for the BTC deposit and a maker at or below the limit. */
     OPEN,
-    /** The target is reached; the ASB no longer quotes, swaps still in progress are being waited for. */
+    /** Maker: target reached, the ASB no longer quotes, running swaps are being waited for. Taker: the swap is running. */
     COMPLETING,
     /** Done: target reached and all swaps finished. */
     FILLED,

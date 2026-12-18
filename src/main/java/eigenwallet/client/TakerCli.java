@@ -1,27 +1,36 @@
 package eigenwallet.client;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 
 /**
- * Thin wrapper around the eigenwallet {@code swap} CLI (the taker side).
+ * Wrapper around eigenwallet's {@code swap} CLI (the taker side: buying XMR with BTC).
  *
- * <p>Since eigenwallet 3.4.1 the CLI can no longer start a swap: {@code buy-xmr} and {@code list-sellers} were
- * removed, so buying XMR only works in the GUI. What the CLI still does is managing swaps you already started:
- * history, resume, cancel-and-refund, balance and withdrawing BTC. Output is returned as text (JSON log lines
- * when {@code json} is on), because the CLI has no structured result format.
+ * <p>The official CLI can no longer start a swap ({@code buy-xmr} was removed in 3.4.1). {@link #startBuyXmr}
+ * needs the <b>patched</b> CLI from {@code taker/} in this repository, which brings back a non-interactive
+ * {@code buy-xmr}. The other methods work with the official CLI too.
  *
  * <p>Do not run these while the GUI has the same data directory open; both take a lock on the swap.
  */
 public class TakerCli {
 
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
     private final Path binary;
     private final boolean testnet;
     private final Path dataDir;
     private final List<String> electrumUrls;
+    private final String moneroNodeUrl;
+    private final boolean tor;
     private final Duration timeout;
 
     /**
@@ -31,30 +40,126 @@ public class TakerCli {
      * @param electrumUrls Electrum servers to use, or empty for the CLI defaults
      */
     public TakerCli(Path binary, boolean testnet, Path dataDir, List<String> electrumUrls) {
-        this(binary, testnet, dataDir, electrumUrls, Duration.ofMinutes(10));
+        this(binary, testnet, dataDir, electrumUrls, null, false, Duration.ofMinutes(10));
     }
 
-    public TakerCli(Path binary, boolean testnet, Path dataDir, List<String> electrumUrls, Duration timeout) {
-        this.binary = binary;
+    /**
+     * @param moneroNodeUrl Monero node for {@code buy-xmr} and {@code resume}, or {@code null} for the public pool
+     * @param tor           route peer-to-peer traffic over Tor ({@code --enable-tor})
+     * @param timeout       time limit for the short commands (not for {@link #startBuyXmr})
+     */
+    public TakerCli(Path binary, boolean testnet, Path dataDir, List<String> electrumUrls, String moneroNodeUrl,
+                    boolean tor, Duration timeout) {
+        this.binary = Objects.requireNonNull(binary);
         this.testnet = testnet;
         this.dataDir = dataDir;
         this.electrumUrls = List.copyOf(electrumUrls);
+        this.moneroNodeUrl = moneroNodeUrl;
+        this.tor = tor;
         this.timeout = timeout;
     }
 
-    /** Past, ongoing and completed swaps. */
-    public String history() {
-        return run(List.of("history"), false);
+    /**
+     * What {@code buy-xmr} should do.
+     *
+     * @param moneroReceiveAddress where the XMR goes
+     * @param maxPrice             highest price accepted, BTC per XMR
+     * @param maxBtc               lock at most this much BTC, or {@code null} for the whole spendable balance
+     * @param changeAddress        BTC change address, or {@code null} to keep change in the internal wallet
+     * @param sellerPeerId         only trade with this maker, or {@code null} for any
+     * @param rendezvousPoints     where to discover makers; empty for eigenwallet's defaults
+     */
+    public record BuyXmrRequest(String moneroReceiveAddress, BigDecimal maxPrice, BigDecimal maxBtc,
+                                String changeAddress, String sellerPeerId, List<String> rendezvousPoints) {
+
+        public BuyXmrRequest {
+            Objects.requireNonNull(moneroReceiveAddress, "moneroReceiveAddress");
+            Objects.requireNonNull(maxPrice, "maxPrice");
+            rendezvousPoints = rendezvousPoints == null ? List.of() : List.copyOf(rendezvousPoints);
+        }
+
+        public static BuyXmrRequest of(String moneroReceiveAddress, BigDecimal maxPrice, BigDecimal maxBtc) {
+            return new BuyXmrRequest(moneroReceiveAddress, maxPrice, maxBtc, null, null, List.of());
+        }
     }
 
-    /** Balance of the internal Bitcoin wallet. */
+    /** One entry of {@link #historyEntries()}. */
+    public record HistoryEntry(String swapId, String state) {
+    }
+
+    /**
+     * Starts {@code swap buy-xmr} (patched CLI). Returns at once; follow the returned process for the deposit
+     * address, the chosen maker and the result.
+     */
+    public BuyXmrProcess startBuyXmr(BuyXmrRequest request) {
+        List<String> args = new ArrayList<>(List.of(
+                "buy-xmr",
+                "--receive-address", request.moneroReceiveAddress(),
+                "--max-price", request.maxPrice().toPlainString()));
+        if (request.maxBtc() != null) {
+            args.add("--max-btc");
+            args.add(request.maxBtc().toPlainString());
+        }
+        if (request.changeAddress() != null) {
+            args.add("--change-address");
+            args.add(request.changeAddress());
+        }
+        if (request.sellerPeerId() != null) {
+            args.add("--seller-peer-id");
+            args.add(request.sellerPeerId());
+        }
+        for (String point : request.rendezvousPoints()) {
+            args.add("--rendezvous-point");
+            args.add(point);
+        }
+        addNodeArgs(args, true);
+        try {
+            Process process = new ProcessBuilder(command(args)).redirectErrorStream(true).start();
+            return new BuyXmrProcess(process);
+        } catch (IOException e) {
+            throw new EigenwalletException("Cannot start " + binary + " buy-xmr: " + e.getMessage(), e);
+        }
+    }
+
+    /** Past, ongoing and completed swaps as raw CLI output. */
+    public String history() {
+        return run(List.of("history"));
+    }
+
+    /** Swaps and their state. Needs the patched CLI, which prints the history as JSON. */
+    public List<HistoryEntry> historyEntries() {
+        String output = history();
+        for (String line : output.split("\\R")) {
+            String trimmed = line.strip();
+            if (!trimmed.startsWith("{") || !trimmed.contains("\"swaps\"")) {
+                continue;
+            }
+            try {
+                JsonNode json = MAPPER.readTree(trimmed);
+                List<HistoryEntry> entries = new ArrayList<>();
+                for (JsonNode s : json.path("swaps")) {
+                    entries.add(new HistoryEntry(s.path("swap_id").asText(), s.path("state").asText()));
+                }
+                return entries;
+            } catch (IOException e) {
+                // try the next line
+            }
+        }
+        throw new EigenwalletException("No swap history in the CLI output (is this the patched swap CLI?)");
+    }
+
+    /** Balance of the internal Bitcoin wallet (log output). */
     public String balance() {
-        return run(List.of("balance"), true);
+        List<String> args = new ArrayList<>(List.of("balance"));
+        addNodeArgs(args, false);
+        return run(args);
     }
 
     /** Resume an interrupted swap. Runs until the swap finishes or the timeout expires. */
     public String resume(UUID swapId) {
-        return run(List.of("resume", "--swap-id", swapId.toString()), true);
+        List<String> args = new ArrayList<>(List.of("resume", "--swap-id", swapId.toString()));
+        addNodeArgs(args, true);
+        return run(args);
     }
 
     /**
@@ -62,24 +167,45 @@ public class TakerCli {
      * cancel timelock has expired.
      */
     public String cancelAndRefund(UUID swapId) {
-        return run(List.of("cancel-and-refund", "--swap-id", swapId.toString()), true);
+        List<String> args = new ArrayList<>(List.of("cancel-and-refund", "--swap-id", swapId.toString()));
+        addNodeArgs(args, false);
+        return run(args);
     }
 
     /**
      * Send BTC from the internal wallet.
      *
-     * @param amountBtc amount in BTC as the CLI expects it (for example {@code "0.01 BTC"}), or {@code null} to sweep
+     * @param amount amount with unit as the CLI expects it (for example {@code "0.01 BTC"}), or {@code null} to sweep
      */
-    public String withdrawBtc(String address, String amountBtc) {
+    public String withdrawBtc(String address, String amount) {
         List<String> args = new ArrayList<>(List.of("withdraw-btc", "--address", address));
-        if (amountBtc != null) {
+        if (amount != null) {
             args.add("--amount");
-            args.add(amountBtc);
+            args.add(amount);
         }
-        return run(args, true);
+        addNodeArgs(args, false);
+        return run(args);
     }
 
-    private String run(List<String> subcommand, boolean withBitcoin) {
+    // ---------------------------------------------------------------- internals
+
+    private void addNodeArgs(List<String> args, boolean withMoneroAndTor) {
+        for (String url : electrumUrls) {
+            args.add("--electrum-rpc");
+            args.add(url);
+        }
+        if (withMoneroAndTor) {
+            if (moneroNodeUrl != null) {
+                args.add("--monero-node-address");
+                args.add(moneroNodeUrl);
+            }
+            if (tor) {
+                args.add("--enable-tor");
+            }
+        }
+    }
+
+    private List<String> command(List<String> subcommand) {
         List<String> cmd = new ArrayList<>();
         cmd.add(binary.toString());
         if (testnet) {
@@ -91,13 +217,11 @@ public class TakerCli {
         }
         cmd.add("--json");
         cmd.addAll(subcommand);
-        if (withBitcoin) {
-            for (String url : electrumUrls) {
-                cmd.add("--electrum-rpc");
-                cmd.add(url);
-            }
-        }
-        ProcessRunner.Result result = ProcessRunner.run(cmd, timeout);
+        return cmd;
+    }
+
+    private String run(List<String> subcommand) {
+        ProcessRunner.Result result = ProcessRunner.run(command(subcommand), timeout);
         if (result.exitCode() != 0) {
             throw new EigenwalletException("swap " + subcommand.get(0) + " failed (exit " + result.exitCode()
                     + "): " + result.output().strip());
