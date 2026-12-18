@@ -1,0 +1,68 @@
+name: Build patched swap CLI (buy-xmr)
+
+# Builds eigenwallet's `swap` CLI with taker/eigenwallet-5.2.0-buy-xmr.patch applied, which adds a
+# non-interactive `buy-xmr` command. The binary is uploaded as a workflow artifact.
+
+on:
+  push:
+    paths:
+      - "taker/**"
+      - ".github/workflows/build-taker.yml"
+  workflow_dispatch:
+
+env:
+  EIGENWALLET_REF: "5.2.0"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
+      - name: Checkout eigenwallet/core
+        uses: actions/checkout@v4
+        with:
+          repository: eigenwallet/core
+          ref: ${{ env.EIGENWALLET_REF }}
+          path: eigenwallet
+          submodules: recursive
+
+      - name: Apply buy-xmr patch
+        working-directory: eigenwallet
+        run: git apply --verbose ../taker/eigenwallet-${{ env.EIGENWALLET_REF }}-buy-xmr.patch
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y autoconf build-essential pkg-config libtool ccache make cmake gcc g++ git curl lbzip2 gperf
+
+      - name: Install Rust 1.92
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.92"
+
+      - name: Cache cargo and build output
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: eigenwallet
+
+      - name: Build swap
+        working-directory: eigenwallet
+        env:
+          CARGO_HTTP_MULTIPLEXING: "false"
+        run: cargo build --release --bin swap
+
+      - name: Smoke test
+        working-directory: eigenwallet
+        run: |
+          ./target/release/swap --version
+          ./target/release/swap buy-xmr --help
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: swap-buy-xmr-${{ env.EIGENWALLET_REF }}-x86_64-linux
+          path: eigenwallet/target/release/swap
+          retention-days: 30

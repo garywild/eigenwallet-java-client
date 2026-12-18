@@ -1,0 +1,326 @@
+diff --git a/swap/src/cli/api/request.rs b/swap/src/cli/api/request.rs
+index 072f77d..bb90913 100644
+--- a/swap/src/cli/api/request.rs
++++ b/swap/src/cli/api/request.rs
+@@ -1059,6 +1059,66 @@ pub async fn buy_xmr(
+     buy_xmr: BuyXmrArgs,
+     swap_id: Uuid,
+     context: Arc<Context>,
++) -> Result<(), anyhow::Error> {
++    buy_xmr_with_auto_approval(buy_xmr, swap_id, context, None).await
++}
++
++/// Rules for choosing a maker without the GUI (`swap buy-xmr`).
++#[derive(Debug, Clone)]
++pub struct AutoBuy {
++    /// Highest acceptable price, in BTC per 1 XMR.
++    pub max_price: bitcoin::Amount,
++    /// Lock at most this much BTC. `None` swaps the whole spendable balance (up to the maker's maximum).
++    pub max_btc: Option<bitcoin::Amount>,
++    /// Only swap with this maker.
++    pub seller: Option<PeerId>,
++}
++
++impl AutoBuy {
++    fn accepts(&self, candidate: &QuoteWithAddress) -> bool {
++        candidate.quote.max_quantity > bitcoin::Amount::ZERO
++            && candidate.quote.price <= self.max_price
++            && self.seller.is_none_or(|seller| seller == candidate.peer_id)
++            && self
++                .max_btc
++                .is_none_or(|max_btc| candidate.quote.min_quantity <= max_btc)
++    }
++
++    /// Approves `candidate` only if it is acceptable and no acceptable quote is cheaper.
++    fn approve(&self, candidate: &QuoteWithAddress, all: &[QuoteWithAddress]) -> bool {
++        if !self.accepts(candidate) {
++            tracing::info!(
++                peer_id = %candidate.peer_id,
++                price = %candidate.quote.price,
++                max_price = %self.max_price,
++                "Skipping maker: price above limit or quantity out of range"
++            );
++            return false;
++        }
++        let cheapest = all
++            .iter()
++            .filter(|q| self.accepts(q))
++            .map(|q| q.quote.price)
++            .min();
++        let approved = cheapest.is_none_or(|cheapest| candidate.quote.price <= cheapest);
++        if approved {
++            tracing::info!(
++                peer_id = %candidate.peer_id,
++                multiaddr = %candidate.multiaddr,
++                price = %candidate.quote.price,
++                "Selected maker"
++            );
++        }
++        approved
++    }
++}
++
++/// [`buy_xmr`], but with `auto` set the maker is chosen by the given rules instead of by the user in the GUI.
++pub async fn buy_xmr_with_auto_approval(
++    buy_xmr: BuyXmrArgs,
++    swap_id: Uuid,
++    context: Arc<Context>,
++    auto: Option<AutoBuy>,
+ ) -> Result<(), anyhow::Error> {
+     let _span = get_swap_tracing_span(swap_id);
+ 
+@@ -1108,6 +1168,8 @@ pub async fn buy_xmr(
+     // Get the existing event loop handle from context
+     let mut event_loop_handle = context.try_get_event_loop_handle().await?;
+     let quotes_rx = event_loop_handle.cached_quotes();
++    let auto_quotes_rx = event_loop_handle.cached_quotes();
++    let max_btc = auto.as_ref().and_then(|auto| auto.max_btc);
+ 
+     // Wait for the user to approve a seller and to deposit coins
+     // Calling determine_btc_to_swap
+@@ -1139,7 +1201,18 @@ pub async fn buy_xmr(
+     let select_offer_result = tokio::select! {
+         result = determine_btc_to_swap(
+             quotes_rx,
+-            bitcoin_wallet.new_address(),
++            {
++                let wallet = Arc::clone(&bitcoin_wallet);
++                async move {
++                    let deposit_address = wallet.new_address().await?;
++                    tracing::info!(
++                        %deposit_address,
++                        %swap_id,
++                        "Waiting for Bitcoin. Send BTC to the deposit address to start the swap"
++                    );
++                    Ok::<_, anyhow::Error>(deposit_address)
++                }
++            },
+             {
+                 let wallet = Arc::clone(&bitcoin_wallet_for_closures);
+                 move || {
+@@ -1176,12 +1249,19 @@ pub async fn buy_xmr(
+                         };
+                         // The Apollo output comes on top of the locked amount.
+                         // The lock fee covers the whole lock transaction.
+-                        w.max_giveable_with_optional_apollo(
+-                            bitcoin::TxLock::script_size(),
+-                            Some(bitcoin::MAX_TX_LOCK_INPUTS),
+-                            apollo_output_shape,
+-                        )
+-                        .await
++                        let (max_giveable, tx_lock_fee) = w
++                            .max_giveable_with_optional_apollo(
++                                bitcoin::TxLock::script_size(),
++                                Some(bitcoin::MAX_TX_LOCK_INPUTS),
++                                apollo_output_shape,
++                            )
++                            .await?;
++                        // With `max_btc` set, lock no more than that; the rest stays in the wallet.
++                        let max_giveable = match max_btc {
++                            Some(max_btc) => std::cmp::min(max_giveable, max_btc),
++                            None => max_giveable,
++                        };
++                        Ok::<_, anyhow::Error>((max_giveable, tx_lock_fee))
+                     }
+                 }
+             },
+@@ -1196,6 +1276,12 @@ pub async fn buy_xmr(
+             swap_id,
+             enable_apollo.then(|| apollo_fee_rx.clone()),
+             |quote_with_address| {
++                if let Some(auto) = auto.clone() {
++                    let all_quotes = auto_quotes_rx.borrow().clone();
++                    return Box::new(async move {
++                        Ok(auto.approve(&quote_with_address, &all_quotes))
++                    }) as Box<dyn Future<Output = Result<bool>> + Send>;
++                }
+                 let tauri_handle_clone = tauri_handle_for_selection.clone();
+                 Box::new(async move {
+                     let details = SelectMakerDetails {
+@@ -1300,7 +1386,7 @@ pub async fn buy_xmr(
+             } => {
+                 match swap_result {
+                     Ok(state) => {
+-                        tracing::debug!(%swap_id, state=%state, "Swap completed")
++                        tracing::info!(%swap_id, state=%state, "Swap completed")
+                     }
+                     Err(error) => {
+                         tracing::error!(%swap_id, "Failed to complete swap: {:#}", error)
+@@ -1390,7 +1476,7 @@ pub async fn resume_swap(
+                 swap_result = bob::run(swap) => {
+                     match swap_result {
+                         Ok(state) => {
+-                            tracing::debug!(%swap_id, state=%state, "Swap completed after resuming")
++                            tracing::info!(%swap_id, state=%state, "Swap completed after resuming")
+                         }
+                         Err(error) => {
+                             tracing::error!(%swap_id, "Failed to resume swap: {:#}", error)
+diff --git a/swap/src/cli/command.rs b/swap/src/cli/command.rs
+index 37b338a..47d4ac9 100644
+--- a/swap/src/cli/command.rs
++++ b/swap/src/cli/command.rs
+@@ -1,8 +1,12 @@
+ use crate::cli::api::Context;
+ use crate::cli::api::request::{
+-    BalanceArgs, CancelAndRefundArgs, ExportBitcoinWalletArgs, GetConfigArgs, GetHistoryArgs,
+-    MoneroRecoveryArgs, Request, ResumeSwapArgs, WithdrawBtcArgs,
++    AutoBuy, BalanceArgs, BuyXmrArgs, CancelAndRefundArgs, ExportBitcoinWalletArgs, GetConfigArgs,
++    GetHistoryArgs, MoneroRecoveryArgs, Request, ResumeSwapArgs, WithdrawBtcArgs,
++    buy_xmr_with_auto_approval,
+ };
++use crate::monero::MoneroAddressPool;
++use libp2p::PeerId;
++use swap_p2p::libp2p_ext::MultiAddrVecExt;
+ use anyhow::Result;
+ use bitcoin::address::NetworkUnchecked;
+ use bitcoin_wallet::{Amount, bitcoin_address};
+@@ -82,6 +86,57 @@ async fn apply_defaults(
+     (json, is_testnet, data): JsonTestnetData,
+ ) -> Result<()> {
+     match cli_cmd {
++        CliCommand::BuyXmr {
++            monero_receive_address,
++            bitcoin_change_address,
++            max_price,
++            max_btc,
++            seller,
++            rendezvous_points,
++            max_offer_difference_percent,
++            enable_apollo,
++            bitcoin,
++            monero,
++            tor,
++        } => {
++            // Both addresses are checked against the network inside buy_xmr.
++            let rendezvous_points = if rendezvous_points.is_empty() {
++                swap_env::defaults::default_rendezvous_points()
++            } else {
++                rendezvous_points
++            };
++
++            ContextBuilder::new(is_testnet)
++                .with_tor(tor.enable_tor)
++                .with_onion_dials(tor.enable_tor)
++                .with_bitcoin(bitcoin)
++                .with_monero(monero)
++                .with_rendezvous_points(rendezvous_points.extract_peer_addresses())
++                .with_data_dir(data)
++                .with_json(json)
++                .build(context.clone())
++                .await?;
++
++            let swap_id = Uuid::new_v4();
++            tracing::info!(%swap_id, %max_price, ?max_btc, "Starting buy-xmr");
++
++            buy_xmr_with_auto_approval(
++                BuyXmrArgs {
++                    bitcoin_change_address,
++                    monero_receive_pool: MoneroAddressPool::from(monero_receive_address),
++                    enable_apollo,
++                    max_offer_difference_to_quote_percent: max_offer_difference_percent,
++                },
++                swap_id,
++                context,
++                Some(AutoBuy {
++                    max_price,
++                    max_btc,
++                    seller,
++                }),
++            )
++            .await?;
++        }
+         CliCommand::History => {
+             ContextBuilder::new(is_testnet)
+                 .with_data_dir(data)
+@@ -89,7 +144,8 @@ async fn apply_defaults(
+                 .build(context.clone())
+                 .await?;
+ 
+-            GetHistoryArgs {}.request(context).await?;
++            let history = GetHistoryArgs {}.request(context).await?;
++            println!("{}", serde_json::to_string(&history)?);
+         }
+         CliCommand::Logs {
+             logs_dir,
+@@ -240,6 +296,65 @@ struct Arguments {
+ 
+ #[derive(structopt::StructOpt, Debug, PartialEq)]
+ enum CliCommand {
++    /// Buy XMR with BTC without the GUI. Waits until the internal Bitcoin wallet holds BTC (send it to the
++    /// logged deposit address), then swaps with the cheapest maker whose price is at most --max-price.
++    BuyXmr {
++        #[structopt(
++            long = "receive-address",
++            help = "The Monero address where you want to receive the XMR",
++            parse(try_from_str = swap_serde::monero::address::parse)
++        )]
++        monero_receive_address: ::monero_address::MoneroAddress,
++
++        #[structopt(
++            long = "change-address",
++            help = "Bitcoin address for change. If omitted, change stays in the internal wallet.",
++            parse(try_from_str = bitcoin_address::parse)
++        )]
++        bitcoin_change_address: Option<bitcoin::Address<NetworkUnchecked>>,
++
++        #[structopt(
++            long = "max-price",
++            help = "Highest price you accept, in BTC per 1 XMR (e.g. 0.0042)",
++            parse(try_from_str = parse_btc)
++        )]
++        max_price: Amount,
++
++        #[structopt(
++            long = "max-btc",
++            help = "Lock at most this much BTC (e.g. 0.01). Default: the whole spendable balance.",
++            parse(try_from_str = parse_btc)
++        )]
++        max_btc: Option<Amount>,
++
++        #[structopt(long = "seller-peer-id", help = "Only swap with the maker that has this peer id")]
++        seller: Option<PeerId>,
++
++        #[structopt(
++            long = "rendezvous-point",
++            help = "Rendezvous point to discover makers (repeatable). Default: the eigenwallet defaults."
++        )]
++        rendezvous_points: Vec<Multiaddr>,
++
++        #[structopt(
++            long = "max-offer-difference-percent",
++            default_value = "1",
++            help = "Abort if the maker offers more than this many percent less XMR than its quote implies"
++        )]
++        max_offer_difference_percent: u32,
++
++        #[structopt(long = "apollo", help = "Back up the swap on the Bitcoin chain with Apollo")]
++        enable_apollo: bool,
++
++        #[structopt(flatten)]
++        bitcoin: Bitcoin,
++
++        #[structopt(flatten)]
++        monero: Monero,
++
++        #[structopt(flatten)]
++        tor: Tor,
++    },
+     /// Show a list of past, ongoing and completed swaps
+     History,
+     /// Output all logging messages that have been issued.
+@@ -322,6 +437,15 @@ enum CliCommand {
+     },
+ }
+ 
++/// Parses a plain BTC amount such as `0.0042` (a denomination like `0.0042 BTC` or `420000 sat` also works).
++fn parse_btc(s: &str) -> Result<Amount> {
++    let s = s.trim();
++    if s.chars().any(|c| c.is_ascii_alphabetic()) {
++        return Ok(s.parse::<Amount>()?);
++    }
++    Ok(Amount::from_str_in(s, bitcoin::Denomination::Bitcoin)?)
++}
++
+ #[derive(structopt::StructOpt, Debug, PartialEq, Default)]
+ pub struct Monero {
+     #[structopt(
