@@ -176,10 +176,11 @@ class TakerOrdersTest {
 
     @Test
     void buyWithoutTakerIsRefused() {
-        EigenwalletTradingApi makerOnly = new EigenwalletTradingApi(null, null, null,
-                new OrderStore(dir.resolve("other.json")));
-        assertThrows(IllegalStateException.class,
-                () -> makerOnly.buyXmr(new BigDecimal("1"), new BigDecimal("0.004")));
+        try (EigenwalletTradingApi makerOnly = new EigenwalletTradingApi(null, null, null,
+                new OrderStore(dir.resolve("other.json")))) {
+            assertThrows(IllegalStateException.class,
+                    () -> makerOnly.buyXmr(new BigDecimal("1"), new BigDecimal("0.004")));
+        }
     }
 
     @Test
@@ -192,15 +193,15 @@ class TakerOrdersTest {
         order.setTakerSwapId(SWAP_ID);
         order.setPendingBtcSats(400_000);
         store.save(order);
-        EigenwalletTradingApi restarted = EigenwalletTradingApi.takerOnly(
-                new TakerCli(script, true, null, List.of()), XMR_ADDRESS, store);
+        try (EigenwalletTradingApi restarted = EigenwalletTradingApi.takerOnly(
+                new TakerCli(script, true, null, List.of()), XMR_ADDRESS, store)) {
+            restarted.sync();
 
-        restarted.sync();
-
-        Order synced = restarted.getOrder(order.getId()).orElseThrow();
-        assertEquals(OrderStatus.FILLED, synced.getStatus());
-        assertEquals(400_000, synced.getFilledBtcSats());
-        assertFalse(synced.isOpen());
+            Order synced = restarted.getOrder(order.getId()).orElseThrow();
+            assertEquals(OrderStatus.FILLED, synced.getStatus());
+            assertEquals(400_000, synced.getFilledBtcSats());
+            assertFalse(synced.isOpen());
+        }
     }
 
     @Test

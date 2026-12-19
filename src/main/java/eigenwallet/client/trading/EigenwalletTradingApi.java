@@ -99,8 +99,10 @@ public class EigenwalletTradingApi implements AutoCloseable {
 
     /** An API that only buys XMR (taker side), without an ASB of your own. */
     public static EigenwalletTradingApi takerOnly(TakerCli taker, String moneroReceiveAddress, OrderStore store) {
-        return new EigenwalletTradingApi(null, null, null, store, TradingOptions.defaults(), Clock.systemUTC())
-                .withTaker(taker, moneroReceiveAddress);
+        EigenwalletTradingApi api =
+                new EigenwalletTradingApi(null, null, null, store, TradingOptions.defaults(), Clock.systemUTC());
+        api.withTaker(taker, moneroReceiveAddress);
+        return api;
     }
 
     /**

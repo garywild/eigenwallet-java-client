@@ -198,11 +198,12 @@ class EigenwalletTradingApiTest {
     @Test
     void ordersSurviveARestartOfTheProgram() {
         Order order = api.sellXmr(bd("1"), bd("0.0042"));
-        EigenwalletTradingApi again = newApi();
-        Order loaded = again.getOrder(order.getId()).orElseThrow();
-        assertEquals(OrderStatus.OPEN, loaded.getStatus());
-        assertEquals(order.getLimitPriceSats(), loaded.getLimitPriceSats());
-        assertEquals(order.getPreexistingSwapIds(), loaded.getPreexistingSwapIds());
+        try (EigenwalletTradingApi again = newApi()) {
+            Order loaded = again.getOrder(order.getId()).orElseThrow();
+            assertEquals(OrderStatus.OPEN, loaded.getStatus());
+            assertEquals(order.getLimitPriceSats(), loaded.getLimitPriceSats());
+            assertEquals(order.getPreexistingSwapIds(), loaded.getPreexistingSwapIds());
+        }
     }
 
     @Test
