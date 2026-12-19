@@ -39,6 +39,12 @@ class TakerOrdersTest {
               echo '{"swaps":[{"swap_id":"%1$s","state":"xmr is redeemed"}]}'
               exit 0
             fi
+            if [[ " $* " == *" list-sellers "* ]]; then
+              echo '{"level":"INFO","fields":{"message":"Discovering makers"}}'
+              echo '{"sellers":[]}'
+              echo '{"sellers":[{"peer_id":"12D3KooWexpensive","multiaddr":"/onion3/aaa:9939","version":"5.2.0","price_sat":410000,"min_quantity_sat":100000,"max_quantity_sat":5000000,"has_reserve_proof":true},{"peer_id":"12D3KooWcheap","multiaddr":"/ip4/1.2.3.4/tcp/9939","version":null,"price_sat":400000,"min_quantity_sat":50000,"max_quantity_sat":0,"has_reserve_proof":false}]}'
+              exit 0
+            fi
             if [[ " $* " == *" buy-xmr "* ]]; then
               echo '{"level":"INFO","fields":{"message":"Starting buy-xmr","swap_id":"%1$s","max_price":"0.0042 BTC"}}'
               echo 'plain text line that is not JSON'
@@ -202,6 +208,30 @@ class TakerOrdersTest {
             assertEquals(400_000, synced.getFilledBtcSats());
             assertFalse(synced.isOpen());
         }
+    }
+
+    @Test
+    void listSellersReturnsTheLastQuotesCheapestFirst() throws Exception {
+        TakerCli taker = new TakerCli(script, false, null, List.of());
+        List<TakerCli.MakerQuote> makers = taker.listSellers(java.time.Duration.ofSeconds(30),
+                List.of("/dns4/rendezvous.example/tcp/8888/p2p/12D3KooWrv"));
+
+        assertEquals(2, makers.size());
+        TakerCli.MakerQuote cheapest = makers.get(0);
+        assertEquals("12D3KooWcheap", cheapest.peerId());
+        assertEquals(0, new BigDecimal("0.004").compareTo(cheapest.price()));
+        assertFalse(cheapest.isAvailable());
+        assertEquals(null, cheapest.version());
+        TakerCli.MakerQuote second = makers.get(1);
+        assertEquals("12D3KooWexpensive", second.peerId());
+        assertTrue(second.isAvailable());
+        assertTrue(second.hasReserveProof());
+        assertEquals("5.2.0", second.version());
+        assertEquals(0, new BigDecimal("0.05").compareTo(second.maxQuantityBtc()));
+
+        String args = Files.readString(dir.resolve("args.txt"));
+        assertTrue(args.contains("list-sellers --duration-seconds 30 --rendezvous-point "
+                + "/dns4/rendezvous.example/tcp/8888/p2p/12D3KooWrv"), args);
     }
 
     @Test

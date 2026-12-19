@@ -171,10 +171,10 @@ index 072f77d..934b32a 100644
                          Err(error) => {
                              tracing::error!(%swap_id, "Failed to resume swap: {:#}", error)
 diff --git a/swap/src/cli/command.rs b/swap/src/cli/command.rs
-index 37b338a..47d4ac9 100644
+index 37b338a..cae9e65 100644
 --- a/swap/src/cli/command.rs
 +++ b/swap/src/cli/command.rs
-@@ -1,8 +1,12 @@
+@@ -1,8 +1,13 @@
  use crate::cli::api::Context;
  use crate::cli::api::request::{
 -    BalanceArgs, CancelAndRefundArgs, ExportBitcoinWalletArgs, GetConfigArgs, GetHistoryArgs,
@@ -183,13 +183,14 @@ index 37b338a..47d4ac9 100644
 +    GetHistoryArgs, MoneroRecoveryArgs, Request, ResumeSwapArgs, WithdrawBtcArgs,
 +    buy_xmr_with_auto_approval,
  };
++use crate::cli::QuoteWithAddress;
 +use crate::monero::MoneroAddressPool;
 +use libp2p::PeerId;
 +use swap_p2p::libp2p_ext::MultiAddrVecExt;
  use anyhow::Result;
  use bitcoin::address::NetworkUnchecked;
  use bitcoin_wallet::{Amount, bitcoin_address};
-@@ -82,6 +86,57 @@ async fn apply_defaults(
+@@ -82,6 +87,108 @@ async fn apply_defaults(
      (json, is_testnet, data): JsonTestnetData,
  ) -> Result<()> {
      match cli_cmd {
@@ -244,10 +245,61 @@ index 37b338a..47d4ac9 100644
 +            )
 +            .await?;
 +        }
++        CliCommand::ListSellers {
++            rendezvous_points,
++            duration_seconds,
++            bitcoin,
++            monero,
++            tor,
++        } => {
++            let rendezvous_points = if rendezvous_points.is_empty() {
++                swap_env::defaults::default_rendezvous_points()
++            } else {
++                rendezvous_points
++            };
++
++            ContextBuilder::new(is_testnet)
++                .with_tor(tor.enable_tor)
++                .with_onion_dials(tor.enable_tor)
++                .with_bitcoin(bitcoin)
++                .with_monero(monero)
++                .with_rendezvous_points(rendezvous_points.extract_peer_addresses())
++                .with_data_dir(data)
++                .with_json(json)
++                .build(context.clone())
++                .await?;
++
++            let event_loop_handle = context.try_get_event_loop_handle().await?;
++            let mut quotes_rx = event_loop_handle.cached_quotes();
++            let deadline =
++                tokio::time::Instant::now() + std::time::Duration::from_secs(duration_seconds);
++            let mut last_printed: Option<Vec<QuoteWithAddress>> = None;
++
++            // Print the makers' quotes as a JSON line whenever they change, until the time is up.
++            loop {
++                let current = quotes_rx.borrow_and_update().clone();
++                if last_printed.as_ref() != Some(&current) {
++                    print_sellers(&current)?;
++                    last_printed = Some(current);
++                }
++                tokio::select! {
++                    changed = quotes_rx.changed() => {
++                        if changed.is_err() {
++                            break;
++                        }
++                    }
++                    _ = tokio::time::sleep_until(deadline) => break,
++                }
++            }
++
++            std::io::Write::flush(&mut std::io::stdout())?;
++            // Nothing is left to do; don't wait for the background tasks (Tor, wallets) to wind down.
++            std::process::exit(0);
++        }
          CliCommand::History => {
              ContextBuilder::new(is_testnet)
                  .with_data_dir(data)
-@@ -89,7 +144,8 @@ async fn apply_defaults(
+@@ -89,7 +196,8 @@ async fn apply_defaults(
                  .build(context.clone())
                  .await?;
  
@@ -257,7 +309,7 @@ index 37b338a..47d4ac9 100644
          }
          CliCommand::Logs {
              logs_dir,
-@@ -240,6 +296,65 @@ struct Arguments {
+@@ -240,6 +348,90 @@ struct Arguments {
  
  #[derive(structopt::StructOpt, Debug, PartialEq)]
  enum CliCommand {
@@ -320,13 +372,58 @@ index 37b338a..47d4ac9 100644
 +        #[structopt(flatten)]
 +        tor: Tor,
 +    },
++    /// List the makers found through the rendezvous points and their quotes. Prints a JSON line
++    /// {"sellers":[...]} each time the set of quotes changes, for --duration-seconds.
++    ListSellers {
++        #[structopt(
++            long = "rendezvous-point",
++            help = "Rendezvous point to discover makers (repeatable). Default: the eigenwallet defaults."
++        )]
++        rendezvous_points: Vec<Multiaddr>,
++
++        #[structopt(
++            long = "duration-seconds",
++            default_value = "90",
++            help = "How long to keep discovering makers before exiting"
++        )]
++        duration_seconds: u64,
++
++        #[structopt(flatten)]
++        bitcoin: Bitcoin,
++
++        #[structopt(flatten)]
++        monero: Monero,
++
++        #[structopt(flatten)]
++        tor: Tor,
++    },
      /// Show a list of past, ongoing and completed swaps
      History,
      /// Output all logging messages that have been issued.
-@@ -322,6 +437,15 @@ enum CliCommand {
+@@ -322,6 +514,35 @@ enum CliCommand {
      },
  }
  
++/// Prints the makers' quotes as one JSON line. Amounts are in satoshis (price per 1 XMR).
++fn print_sellers(quotes: &[QuoteWithAddress]) -> Result<()> {
++    let sellers: Vec<serde_json::Value> = quotes
++        .iter()
++        .map(|q| {
++            serde_json::json!({
++                "peer_id": q.peer_id.to_string(),
++                "multiaddr": q.multiaddr.to_string(),
++                "version": q.version.as_ref().map(|v| v.to_string()),
++                "price_sat": q.quote.price.to_sat(),
++                "min_quantity_sat": q.quote.min_quantity.to_sat(),
++                "max_quantity_sat": q.quote.max_quantity.to_sat(),
++                "has_reserve_proof": q.quote.reserve_proof.is_some(),
++            })
++        })
++        .collect();
++    println!("{}", serde_json::json!({ "sellers": sellers }));
++    Ok(())
++}
++
 +/// Parses a plain BTC amount such as `0.0042` (a denomination like `0.0042 BTC` or `420000 sat` also works).
 +fn parse_btc(s: &str) -> Result<Amount> {
 +    let s = s.trim();

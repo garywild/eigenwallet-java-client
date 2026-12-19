@@ -26,8 +26,9 @@ This library builds limit orders on both:
 | Buy XMR / sell BTC | taker (patched CLI) | `buyXmr(xmr, limit)` / `sellBtc(btc, limit)`. Runs `swap buy-xmr`, which takes the cheapest maker at or below your limit. |
 | Cancel | both | Maker: stops quoting. Taker: stops the CLI, as long as no maker has been chosen yet. |
 | Open orders | both | Kept in a JSON file, matched against the ASB's swaps and the CLI's log. |
+| Market offers of all makers | taker (patched CLI) | `TakerCli.listSellers(Duration.ofSeconds(90))` returns every maker's price and swap size range, cheapest first. |
 
-**Buying needs a patched CLI.** eigenwallet removed `buy-xmr` from its CLI in 3.4.1; since then only the GUI can buy. [`taker/`](taker/README.md) has a small patch for eigenwallet 5.2.0 that brings it back without the GUI, and a GitHub Actions workflow that builds it.
+**Buying and listing makers need a patched CLI.** eigenwallet removed `buy-xmr` and `list-sellers` from its CLI in 3.4.1; since then only the GUI can do these. [`taker/`](taker/README.md) has a small patch for eigenwallet 5.2.0 that brings it back without the GUI, and a GitHub Actions workflow that builds it.
 
 Rules per side:
 

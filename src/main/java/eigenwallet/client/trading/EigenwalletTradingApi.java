@@ -220,6 +220,8 @@ public class EigenwalletTradingApi implements AutoCloseable {
         takerProcesses.put(order.getId(), process);
         UUID id = order.getId();
         process.addListener(p -> onTakerUpdate(id, p));
+        // The CLI may already have logged something (e.g. the deposit address) before the listener was added.
+        onTakerUpdate(id, process);
         return order;
     }
 

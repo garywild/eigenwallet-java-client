@@ -1,6 +1,30 @@
-# Patched `swap` CLI: non-interactive `buy-xmr`
+# Patched `swap` CLI: non-interactive `buy-xmr` and `list-sellers`
 
-eigenwallet removed `buy-xmr` from its CLI in 3.4.1. The code that buys XMR is still in the `swap` library, but the GUI picks the maker. `eigenwallet-5.2.0-buy-xmr.patch` brings the command back without the GUI. It is about 220 lines and only touches `swap/src/cli/command.rs` and `swap/src/cli/api/request.rs`.
+eigenwallet removed `buy-xmr` and `list-sellers` from its CLI in 3.4.1. The code for both is still in the `swap` library, but only the GUI uses it. `eigenwallet-5.2.0-buy-xmr.patch` brings both commands back without the GUI. It only touches `swap/src/cli/command.rs` and `swap/src/cli/api/request.rs`.
+
+## `list-sellers`: the offers of all makers
+
+```
+swap [--testnet] [-d <data-dir>] --json list-sellers \
+    [--duration-seconds 90]       # how long to keep discovering makers
+    [--rendezvous-point <multiaddr> ...]   # default: eigenwallet's rendezvous points
+    [--electrum-rpc <url> ...] [--monero-node-address <url>] [--enable-tor]
+```
+
+It finds makers through the rendezvous points, the same way the GUI does, and asks each one for its quote. Every time the set of quotes changes, it prints one JSON line:
+
+```json
+{"sellers":[{"peer_id":"12D3KooW...","multiaddr":"/onion3/...","version":"5.2.0",
+  "price_sat":400000,"min_quantity_sat":50000,"max_quantity_sat":5000000,"has_reserve_proof":true}]}
+```
+
+- `price_sat` is the price in satoshis per 1 XMR.
+- `min_quantity_sat` / `max_quantity_sat` is the swap size range in satoshis. A maximum of 0 means the maker offers nothing right now.
+- `has_reserve_proof` means the maker proved it holds the XMR.
+
+The last line is the most complete. In Java: `TakerCli.listSellers(Duration.ofSeconds(90))`.
+
+## `buy-xmr`
 
 ```
 swap [--testnet] [-d <data-dir>] --json buy-xmr \
@@ -27,6 +51,7 @@ What the patch changes:
 - **Amount cap:** `--max-btc` caps the amount that is locked.
 - **Extra log lines:** the deposit address (`Waiting for Bitcoin…`), the chosen maker (`Selected maker`, `Swap starting` with `btc_lock_amount_sat` / `price_sat`) and `Swap completed` are now logged at INFO level.
 - **`swap history`:** now prints the swap list as JSON.
+- **`list-sellers`:** new command, see above.
 
 ## Get the binary
 

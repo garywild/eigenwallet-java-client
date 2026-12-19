@@ -15,9 +15,9 @@ import java.util.UUID;
 /**
  * Wrapper around eigenwallet's {@code swap} CLI (the taker side: buying XMR with BTC).
  *
- * <p>The official CLI can no longer start a swap ({@code buy-xmr} was removed in 3.4.1). {@link #startBuyXmr}
- * needs the <b>patched</b> CLI from {@code taker/} in this repository, which brings back a non-interactive
- * {@code buy-xmr}. The other methods work with the official CLI too.
+ * <p>The official CLI can no longer start a swap or list makers ({@code buy-xmr} and {@code list-sellers} were
+ * removed in 3.4.1). {@link #startBuyXmr} and {@link #listSellers} need the <b>patched</b> CLI from {@code taker/}
+ * in this repository. The other methods work with the official CLI too.
  *
  * <p>Do not run these while the GUI has the same data directory open; both take a lock on the swap.
  */
@@ -85,6 +85,91 @@ public class TakerCli {
 
     /** One entry of {@link #historyEntries()}. */
     public record HistoryEntry(String swapId, String state) {
+    }
+
+    /**
+     * A maker's quote as found by {@link #listSellers}. Amounts in satoshis; the price is per 1 XMR.
+     *
+     * @param hasReserveProof the maker proved it holds the XMR for its maximum quantity
+     */
+    public record MakerQuote(String peerId, String multiaddr, String version, long priceSats,
+                             long minQuantitySats, long maxQuantitySats, boolean hasReserveProof) {
+
+        /** Price in BTC per XMR. */
+        public BigDecimal price() {
+            return Units.satsToBtc(priceSats);
+        }
+
+        public BigDecimal minQuantityBtc() {
+            return Units.satsToBtc(minQuantitySats);
+        }
+
+        public BigDecimal maxQuantityBtc() {
+            return Units.satsToBtc(maxQuantitySats);
+        }
+
+        /** {@code false} when the maker currently offers nothing (maximum quantity 0). */
+        public boolean isAvailable() {
+            return maxQuantitySats > 0;
+        }
+    }
+
+    /**
+     * Discovers makers through the rendezvous points and returns their quotes, cheapest first (patched CLI).
+     * Takes about {@code discoverFor} plus the time to start Tor and the wallets.
+     *
+     * @param discoverFor      how long to keep discovering; 60 to 120 seconds finds most makers
+     * @param rendezvousPoints where to look; empty for eigenwallet's defaults
+     */
+    public List<MakerQuote> listSellers(Duration discoverFor, List<String> rendezvousPoints) {
+        List<String> args = new ArrayList<>(List.of(
+                "list-sellers", "--duration-seconds", Long.toString(Math.max(1, discoverFor.toSeconds()))));
+        for (String point : rendezvousPoints) {
+            args.add("--rendezvous-point");
+            args.add(point);
+        }
+        addNodeArgs(args, true);
+        ProcessRunner.Result result = ProcessRunner.run(command(args), discoverFor.plus(Duration.ofMinutes(10)));
+        if (result.exitCode() != 0) {
+            throw new EigenwalletException("swap list-sellers failed (exit " + result.exitCode() + "): "
+                    + result.output().strip());
+        }
+        return parseSellers(result.output());
+    }
+
+    /** {@link #listSellers(Duration, List)} with eigenwallet's default rendezvous points. */
+    public List<MakerQuote> listSellers(Duration discoverFor) {
+        return listSellers(discoverFor, List.of());
+    }
+
+    /** Reads the last {"sellers":[...]} line of the CLI output. */
+    static List<MakerQuote> parseSellers(String output) {
+        String[] lines = output.split("\\R");
+        for (int i = lines.length - 1; i >= 0; i--) {
+            String line = lines[i].strip();
+            if (!line.startsWith("{") || !line.contains("\"sellers\"")) {
+                continue;
+            }
+            try {
+                JsonNode json = MAPPER.readTree(line);
+                List<MakerQuote> sellers = new ArrayList<>();
+                for (JsonNode s : json.path("sellers")) {
+                    sellers.add(new MakerQuote(
+                            s.path("peer_id").asText(),
+                            s.path("multiaddr").asText(),
+                            s.path("version").isNull() ? null : s.path("version").asText(null),
+                            s.path("price_sat").asLong(),
+                            s.path("min_quantity_sat").asLong(),
+                            s.path("max_quantity_sat").asLong(),
+                            s.path("has_reserve_proof").asBoolean()));
+                }
+                sellers.sort(java.util.Comparator.comparingLong(MakerQuote::priceSats));
+                return sellers;
+            } catch (IOException e) {
+                // not the line we look for
+            }
+        }
+        throw new EigenwalletException("No maker list in the CLI output (is this the patched swap CLI?)");
     }
 
     /**
