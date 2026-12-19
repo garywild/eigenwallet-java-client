@@ -43,6 +43,7 @@ public class BuyXmrProcess implements AutoCloseable {
     private static final int TAIL_LINES = 200;
 
     private final Process process;
+    private final Thread reader;
     private final List<Consumer<BuyXmrProcess>> listeners = new CopyOnWriteArrayList<>();
     private final Deque<String> tail = new ArrayDeque<>();
 
@@ -57,7 +58,7 @@ public class BuyXmrProcess implements AutoCloseable {
 
     BuyXmrProcess(Process process) {
         this.process = Objects.requireNonNull(process);
-        Thread reader = new Thread(this::readOutput, "swap-buy-xmr-output");
+        this.reader = new Thread(this::readOutput, "swap-buy-xmr-output");
         reader.setDaemon(true);
         reader.start();
     }
@@ -118,9 +119,18 @@ public class BuyXmrProcess implements AutoCloseable {
         return new ArrayList<>(tail);
     }
 
-    /** Waits for the process to end. Returns {@code false} on timeout. */
+    /**
+     * Waits for the process to end and for its last output to be handled (stage and listeners updated).
+     * Returns {@code false} on timeout.
+     */
     public boolean waitFor(long timeout, TimeUnit unit) throws InterruptedException {
-        return process.waitFor(timeout, unit);
+        long deadline = System.nanoTime() + unit.toNanos(timeout);
+        if (!process.waitFor(timeout, unit)) {
+            return false;
+        }
+        long remainingMillis = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+        reader.join(Math.max(1, remainingMillis));
+        return !reader.isAlive();
     }
 
     /**

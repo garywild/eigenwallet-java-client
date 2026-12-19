@@ -72,8 +72,16 @@ class TakerOrdersTest {
 
     @AfterEach
     void tearDown() throws Exception {
+        // Let every fake swap process run to the end and wait until its last output has been handled
+        // (that updates orders.json in the temp dir), so JUnit can delete the temp dir afterwards.
         Files.writeString(dir.resolve("go"), "");
         Files.writeString(dir.resolve("finish"), "");
+        for (Order o : api.getOrders()) {
+            BuyXmrProcess process = api.getTakerProcess(o.getId()).orElse(null);
+            if (process != null) {
+                assertTrue(process.waitFor(20, java.util.concurrent.TimeUnit.SECONDS), "fake swap did not exit");
+            }
+        }
         api.close();
     }
 
