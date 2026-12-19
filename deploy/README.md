@@ -95,3 +95,20 @@ With the vault locked, or a key directory outside it, these calls throw an `Eige
 - **Ciphertext:** copy `~/.eigenwallet-vault.enc` as it is, to a USB stick or the NAS. It is encrypted, including `gocryptfs.conf`.
 - **Password or master key:** you need one of them to open the copy.
 - **Test once:** check that you can restore. Mount the copy somewhere else with `gocryptfs <copy> <empty dir>`.
+
+## Calling the ASB RPC from the terminal: `asb-rpc`
+
+`asb-rpc` calls one ASB JSON-RPC method and says plainly what went wrong if it fails. Messages are in Dutch.
+
+```bash
+install -m 700 deploy/asb-rpc ~/bin/
+asb-rpc                     # XMR deposit address (monero_address)
+asb-rpc monero_balance
+asb-rpc get_current_quote
+asb-rpc get_swaps
+```
+
+- Password: taken from `ASB_RPC_PASSWORD` if set, otherwise asked for without echo. The script allows 3 attempts. This is the RPC password from `gen-rpc-auth`, not the vault password.
+- The password goes to curl on stdin, so it does not show up in `ps`.
+- Exit codes: 0 ok, 2 usage, 3 ASB not reachable or time-out, 4 password refused, 5 unexpected reply, 6 RPC error (e.g. unknown method).
+- `ASB_RPC_URL` overrides the default `http://127.0.0.1:9944`.

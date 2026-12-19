@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# asb-rpc — roep een ASB JSON-RPC-methode aan met duidelijke meldingen.
+#
+#   asb-rpc                      # = monero_address (stortadres XMR)
+#   asb-rpc monero_balance       # saldo in piconero
+#   asb-rpc get_current_quote
+#   asb-rpc <methode> '<params als JSON>'
+#
+# Wachtwoord: uit $ASB_RPC_PASSWORD, anders wordt erom gevraagd (onzichtbaar).
+# Bij een fout wachtwoord mag je het nog 2 keer proberen.
+# Adres/poort: $ASB_RPC_URL (standaard http://127.0.0.1:9944).
+set -uo pipefail
+
+URL="${ASB_RPC_URL:-http://127.0.0.1:9944}"
+METHOD="${1:-monero_address}"
+PARAMS="${2:-[]}"
+
+command -v curl >/dev/null || { echo "Fout: curl ontbreekt (sudo apt install curl)." >&2; exit 2; }
+command -v jq   >/dev/null || { echo "Fout: jq ontbreekt (sudo apt install jq)." >&2; exit 2; }
+
+echo "$PARAMS" | jq -e . >/dev/null 2>&1 || {
+  echo "Fout: parameters zijn geen geldige JSON: $PARAMS" >&2; exit 2; }
+
+ask_password() {
+  if [[ ! -r /dev/tty ]]; then
+    echo "Fout: geen wachtwoord in ASB_RPC_PASSWORD en geen terminal om erom te vragen." >&2
+    exit 2
+  fi
+  read -r -s -p "ASB RPC-wachtwoord: " PASS </dev/tty
+  echo >&2
+}
+
+PASS="${ASB_RPC_PASSWORD:-}"
+FROM_ENV=1
+if [[ -z "$PASS" ]]; then FROM_ENV=0; ask_password; fi
+
+BODY=$(jq -cn --arg m "$METHOD" --argjson p "$PARAMS" \
+  '{jsonrpc:"2.0",id:1,method:$m,params:$p}')
+TMP=$(mktemp)
+trap 'rm -f "$TMP"' EXIT
+
+for attempt in 1 2 3; do
+  # Wachtwoord via stdin-config, zodat het niet in 'ps' zichtbaar is.
+  CODE=$(printf 'header = "Authorization: Bearer %s"\n' "$PASS" |
+    curl -s -o "$TMP" -w '%{http_code}' --max-time 60 -K - \
+      -H 'Content-Type: application/json' -d "$BODY" "$URL")
+  RC=$?
+
+  if (( RC == 7 )); then
+    echo "✗ Geen verbinding met $URL — de ASB draait niet of luistert niet op die poort." >&2
+    echo "  Controleer: systemctl --user status asb   en   ss -ltn | grep 9944" >&2
+    echo "  Kluis open? mountpoint ~/eigenwallet-vault" >&2
+    exit 3
+  elif (( RC == 28 )); then
+    echo "✗ Time-out: de ASB reageert niet binnen 60 s (nog aan het opstarten/synchroniseren?)." >&2
+    exit 3
+  elif (( RC != 0 )); then
+    echo "✗ curl-fout $RC bij verbinden met $URL." >&2
+    exit 3
+  fi
+
+  if [[ "$CODE" == 401 || "$CODE" == 403 ]]; then
+    echo "✗ Wachtwoord geweigerd (HTTP $CODE)." >&2
+    if (( FROM_ENV )); then
+      echo "  Het wachtwoord in ASB_RPC_PASSWORD klopt niet. Wis het met: unset ASB_RPC_PASSWORD" >&2
+      exit 4
+    fi
+    if (( attempt < 3 )); then
+      echo "  Let op: dit is het RPC-wachtwoord (van gen-rpc-auth), niet je kluiswachtwoord." >&2
+      ask_password
+      continue
+    fi
+    echo "  3 keer fout — gestopt." >&2
+    exit 4
+  fi
+  break
+done
+
+if [[ "$CODE" != 200 ]]; then
+  echo "✗ Onverwacht antwoord van de ASB (HTTP $CODE):" >&2
+  head -c 500 "$TMP" >&2; echo >&2
+  exit 5
+fi
+
+if ! jq -e . "$TMP" >/dev/null 2>&1; then
+  echo "✗ Antwoord is geen JSON:" >&2
+  head -c 500 "$TMP" >&2; echo >&2
+  exit 5
+fi
+
+if jq -e '.error' "$TMP" >/dev/null; then
+  MSG=$(jq -r '.error.message // .error' "$TMP")
+  echo "✗ De ASB gaf een fout bij '$METHOD': $MSG" >&2
+  if jq -e '.error.code == -32601' "$TMP" >/dev/null; then
+    echo "  Deze methode bestaat niet. Bijvoorbeeld: monero_address, monero_balance," >&2
+    echo "  bitcoin_balance, get_current_quote, get_swaps, peer_id, multiaddresses," >&2
+    echo "  active_connections, registration_status, check_connection" >&2
+  fi
+  exit 6
+fi
+
+echo "✓ $METHOD" >&2
+if [[ "$METHOD" == *_seed ]]; then
+  echo "  ⚠ Geheim! Alleen op papier overnemen; nooit plakken in chat, mail of bestanden." >&2
+fi
+# Losse tekst (zoals een adres) kaal tonen, de rest netjes als JSON.
+jq -r 'if (.result|type) == "string" then .result
+       elif (.result|type) == "object" and (.result|keys) == ["address"] then .result.address
+       else .result end' "$TMP"
