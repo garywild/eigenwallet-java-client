@@ -56,6 +56,26 @@ The service only starts while the vault is unlocked. `eigenwallet-unlock` starts
 
 `eigenwallet-lock` refuses while a swap CLI process (buy-xmr / resume) is running. Before stopping the ASB it asks for confirmation: check first that no swaps are running (`OpenOrders`). A swap interrupted for long enough to pass its timelocks can cost money.
 
+## Replacing keys
+
+```bash
+deploy/rotate-keys.sh taker            # new seed.pem for the swap CLI
+deploy/rotate-keys.sh asb              # new seed.pem, Monero wallet and peer id for the ASB
+deploy/rotate-keys.sh asb --testnet    # the same for testnet
+```
+
+The script refuses when:
+- the vault is locked;
+- a swap is still running (it checks the CLI history or the ASB's swaps);
+- a wallet still holds funds. It checks the CLI's BTC balance, and the ASB's BTC and XMR balance over RPC, so the ASB has to be running for the check.
+
+The old key directory is renamed to `<dir>.old-<date-time>` inside the vault, not deleted. The program creates new keys on its next start. After rotating the ASB, write down the new backups (`export-monero-wallet`, `export-bitcoin-wallet`). Takers then see it as a new maker.
+
+To empty the wallets first:
+- **ASB BTC:** `AsbRpcClient.withdrawBtc(address, null)`.
+- **ASB XMR:** the ASB has no withdraw command for XMR. Restore its 25 words in a Monero wallet such as Feather and send the XMR from there.
+- **CLI BTC:** `TakerCli.withdrawBtc(address, null)`.
+
 ## Java: refuse to trade outside the vault
 
 ```java
