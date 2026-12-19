@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Stops the asb service and locks the eigenwallet vault.
+#
+# Refuses while a swap CLI process (buy-xmr / resume / cancel-and-refund) is running. For the ASB it
+# asks for confirmation: stopping it in the middle of a swap is safe only if it is started again well
+# before the swap's timelocks expire. Check for running swaps first (OpenOrders, or the asb logs).
+#   --yes   skip the confirmation (the swap CLI check still applies)
+set -euo pipefail
+
+VAULT="${VAULT:-$HOME/eigenwallet-vault}"
+YES="${1:-}"
+
+if ! mountpoint -q "$VAULT"; then
+  echo "Vault already locked."
+  exit 0
+fi
+
+if pgrep -f '(^|/)swap .*(buy-xmr|resume|cancel-and-refund)' >/dev/null; then
+  echo "ERROR: a swap CLI process is running (a buy may be in progress). Not locking." >&2
+  pgrep -af '(^|/)swap ' >&2 || true
+  exit 1
+fi
+
+if systemctl --user is-active --quiet asb 2>/dev/null; then
+  if [ "$YES" != "--yes" ]; then
+    read -r -p "Stop the ASB and lock? Make sure no swaps are running. [y/N] " answer
+    case "$answer" in y|Y|j|J) ;; *) echo "Aborted."; exit 1;; esac
+  fi
+  systemctl --user stop asb
+  echo "asb service stopped."
+fi
+
+if pgrep -f '(^|/)asb .*start' >/dev/null; then
+  echo "ERROR: an asb is still running outside the service (e.g. in a terminal). Stop it with Ctrl+C first." >&2
+  exit 1
+fi
+
+# Anything still holding files in the vault (e.g. a list-sellers run) has to go first.
+pkill -f '(^|/)swap .*list-sellers' 2>/dev/null || true
+sleep 1
+
+if command -v fusermount3 >/dev/null; then
+  fusermount3 -u "$VAULT"
+else
+  fusermount -u "$VAULT"
+fi
+echo "Vault locked."

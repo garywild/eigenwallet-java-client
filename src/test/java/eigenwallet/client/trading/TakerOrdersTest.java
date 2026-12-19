@@ -235,6 +235,20 @@ class TakerOrdersTest {
     }
 
     @Test
+    void lockedVaultBlocksBuyingAndListing() throws Exception {
+        Path mounts = dir.resolve("mounts");
+        Files.writeString(mounts, "/dev/sda1 / ext4 rw 0 0\n"); // vault not mounted
+        Path vaultDir = Files.createDirectories(dir.resolve("vault"));
+        eigenwallet.client.VaultGuard guard = eigenwallet.client.VaultGuardAccess.guard(vaultDir, mounts);
+        api.requireVault(guard, dir.resolve("data"));
+
+        assertThrows(eigenwallet.client.EigenwalletException.class,
+                () -> api.buyXmr(new BigDecimal("1"), new BigDecimal("0.0042")));
+        assertTrue(api.getOrders().isEmpty(), "no order may be stored while the vault is locked");
+        assertFalse(Files.exists(dir.resolve("args.txt")), "the CLI must not have been started");
+    }
+
+    @Test
     void xmrAmountFromBtcAndPrice() {
         assertEquals(2_500_000_000_000L, EigenwalletTradingApi.xmrFor(1_000_000, 400_000));
         assertEquals(0, EigenwalletTradingApi.xmrFor(1_000_000, 0));

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Unlocks the eigenwallet vault (asks for its password) and starts the asb service, if installed.
+set -euo pipefail
+
+VAULT_ENC="${VAULT_ENC:-$HOME/.eigenwallet-vault.enc}"
+VAULT="${VAULT:-$HOME/eigenwallet-vault}"
+
+if mountpoint -q "$VAULT"; then
+  echo "Vault already unlocked: $VAULT"
+else
+  gocryptfs "$VAULT_ENC" "$VAULT"
+  echo "Vault unlocked: $VAULT"
+fi
+
+if systemctl --user cat asb >/dev/null 2>&1; then
+  systemctl --user start asb
+  echo "asb service started (logs: journalctl --user -u asb -f)"
+fi

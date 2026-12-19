@@ -46,6 +46,10 @@ Rules per side:
 
 **Overfill risk:** the ASB does not know your order size. If two takers start a swap at the same moment, together they can take up to one swap more than what was left of the order. To limit this, keep the max swap size small, or keep only the XMR you want to sell in the ASB wallet.
 
+## Key storage
+
+The ASB and the `swap` CLI keep `seed.pem` and their wallets **unencrypted** on disk. Whoever has a copy of `seed.pem` can take the funds. [`deploy/`](deploy/README.md) has scripts that move these directories into an encrypted gocryptfs vault that you unlock after each reboot. `VaultGuard` makes the Java API refuse to trade while the vault is locked or the keys are outside it.
+
 ## Setup
 
 1. **Run an ASB.** The easiest way is eigenwallet's `orchestrator`, which sets up bitcoind, electrs, monerod and the asb in Docker. Generate the RPC password file with `orchestrator gen-rpc-auth`. Start on **testnet**.

@@ -32,6 +32,7 @@ public class TakerCli {
     private final String moneroNodeUrl;
     private final boolean tor;
     private final Duration timeout;
+    private volatile VaultGuard vault;
 
     /**
      * @param binary       path to the {@code swap} binary
@@ -57,6 +58,33 @@ public class TakerCli {
         this.moneroNodeUrl = moneroNodeUrl;
         this.tor = tor;
         this.timeout = timeout;
+    }
+
+    /**
+     * From now on, every command first checks that the CLI's data directory is inside the unlocked vault, so
+     * the CLI never creates or reads keys outside it.
+     */
+    public TakerCli withVault(VaultGuard vault) {
+        this.vault = Objects.requireNonNull(vault);
+        return this;
+    }
+
+    /** The data directory the CLI uses: {@code dataDir}, or the CLI's default under XDG_DATA_HOME. */
+    Path effectiveDataDir() {
+        if (dataDir != null) {
+            return dataDir;
+        }
+        String xdg = System.getenv("XDG_DATA_HOME");
+        Path base = xdg != null && !xdg.isBlank() ? Path.of(xdg)
+                : Path.of(System.getProperty("user.home"), ".local", "share");
+        return base.resolve("xmr-btc-swap").resolve("cli");
+    }
+
+    private void checkVault() {
+        VaultGuard v = vault;
+        if (v != null) {
+            v.check(effectiveDataDir());
+        }
     }
 
     /**
@@ -291,6 +319,7 @@ public class TakerCli {
     }
 
     private List<String> command(List<String> subcommand) {
+        checkVault();
         List<String> cmd = new ArrayList<>();
         cmd.add(binary.toString());
         if (testnet) {

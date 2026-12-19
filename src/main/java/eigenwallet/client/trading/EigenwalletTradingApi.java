@@ -7,6 +7,7 @@ import eigenwallet.client.BuyXmrProcess;
 import eigenwallet.client.EigenwalletException;
 import eigenwallet.client.TakerCli;
 import eigenwallet.client.Units;
+import eigenwallet.client.VaultGuard;
 
 import java.math.BigDecimal;
 import java.math.MathContext;
@@ -80,6 +81,8 @@ public class EigenwalletTradingApi implements AutoCloseable {
 
     private TakerCli taker;
     private String defaultReceiveAddress;
+    private VaultGuard vault;
+    private List<java.nio.file.Path> vaultKeyDirs = List.of();
     private final Map<UUID, BuyXmrProcess> takerProcesses = new ConcurrentHashMap<>();
 
     public EigenwalletTradingApi(AsbRpcClient rpc, AsbConfigFile config, AsbRestarter restarter, OrderStore store) {
@@ -113,7 +116,30 @@ public class EigenwalletTradingApi implements AutoCloseable {
     public synchronized EigenwalletTradingApi withTaker(TakerCli taker, String moneroReceiveAddress) {
         this.taker = Objects.requireNonNull(taker);
         this.defaultReceiveAddress = moneroReceiveAddress;
+        if (vault != null) {
+            taker.withVault(vault);
+        }
         return this;
+    }
+
+    /**
+     * Refuse to place orders unless the vault is unlocked and {@code keyDirs} (for example the ASB data directory
+     * and the swap CLI data directory) are inside it. Also makes the taker CLI check its data directory before
+     * every command.
+     */
+    public synchronized EigenwalletTradingApi requireVault(VaultGuard vault, java.nio.file.Path... keyDirs) {
+        this.vault = Objects.requireNonNull(vault);
+        this.vaultKeyDirs = List.of(keyDirs);
+        if (taker != null) {
+            taker.withVault(vault);
+        }
+        return this;
+    }
+
+    private void checkVault() {
+        if (vault != null) {
+            vault.check(vaultKeyDirs.toArray(java.nio.file.Path[]::new));
+        }
     }
 
     /** The underlying ASB RPC client, for balances, swaps, withdrawals and so on. */
@@ -193,6 +219,7 @@ public class EigenwalletTradingApi implements AutoCloseable {
         if (receiveAddress == null || receiveAddress.isBlank()) {
             throw new IllegalArgumentException("A Monero receive address is required");
         }
+        checkVault();
         Optional<Order> open = store.all().stream()
                 .filter(o -> o.getSide() == OrderSide.BUY_XMR && o.isOpen()).findFirst();
         if (open.isPresent()) {
@@ -323,6 +350,7 @@ public class EigenwalletTradingApi implements AutoCloseable {
     private synchronized Order place(BigDecimal targetBtc, BigDecimal limitPrice, BigDecimal minSwapBtc,
                                      BigDecimal maxSwapBtc) {
         requireMaker();
+        checkVault();
         requirePositive(minSwapBtc, "minSwapBtc");
         requirePositive(maxSwapBtc, "maxSwapBtc");
         if (minSwapBtc.compareTo(maxSwapBtc) > 0) {

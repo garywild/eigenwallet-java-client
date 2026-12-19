@@ -1,0 +1,25 @@
+# systemd user service for the eigenwallet ASB (mainnet).
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/asb.service ~/.config/systemd/user/asb.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable asb          # start automatically once the vault is unlocked
+#   sudo loginctl enable-linger "$USER"  # keep user services running without a login session
+#
+# %h is your home directory. Adjust the paths and the RPC port if yours differ.
+# The ASB is only started while the vault is unlocked (ConditionPathIsMountPoint); eigenwallet-unlock
+# starts it after unlocking.
+
+[Unit]
+Description=eigenwallet ASB (mainnet)
+After=network-online.target
+ConditionPathIsMountPoint=%h/eigenwallet-vault
+
+[Service]
+ExecStart=%h/eigenwallet-mainnet/asb --json start --rpc-bind-host 127.0.0.1 --rpc-bind-port 9944 --rpc-auth-file %h/eigenwallet-mainnet/rpc-auth
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target
