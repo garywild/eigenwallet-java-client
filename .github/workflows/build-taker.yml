@@ -44,10 +44,13 @@ jobs:
         with:
           toolchain: "1.92"
 
-      - name: Cache cargo and build output
+      # Only the cargo registry is cached: a cached target/ dir breaks monero-sys's C++ build
+      # ("make depends: No makefile found"), so every build compiles from scratch.
+      - name: Cache cargo registry
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: eigenwallet
+          cache-targets: "false"
 
       - name: Build swap
         working-directory: eigenwallet
