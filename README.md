@@ -3,7 +3,11 @@
 A Java library for running an [eigenwallet](https://github.com/eigenwallet/core) maker (the `asb` daemon) from your own code. It has two layers:
 
 - **`AsbRpcClient`**: a client for the ASB's JSON-RPC API (quote, balances, swaps, withdraw, and so on).
-- **`EigenwalletTradingApi`**: limit orders in both directions, with `sellXmr` / `buyBtc` (maker side, through your ASB), `buyXmr` / `sellBtc` (taker side, through a patched `swap` CLI), `cancel`, `getOpenOrders` and `getOrder`.
+- **`EigenwalletTradingApi`**: limit orders in both directions, with `sellXmrExact` / `sellXmr` / `buyBtc` (maker side, through your ASB), `buyXmr` / `sellBtc` (taker side, through a patched `swap` CLI), `cancel`, `getOpenOrders` and `getOrder`.
+- **`AsbHealth`**: one check of everything that decides whether takers can trade with your ASB.
+- **`RpcPassword`**: gets the RPC password from a file, the environment, a dialog or the terminal, so it never sits in your code.
+
+Ready-to-run programs are in [`examples/`](examples/README.md); scripts for the vault, backups and the terminal are in [`deploy/`](deploy/README.md).
 
 It is written against eigenwallet **5.2.0** (December 2026). The RPC method names and payloads come from `swap-controller-api/src/lib.rs`, and the config keys from `swap-env/src/config.rs`.
 
@@ -22,7 +26,8 @@ This library builds limit orders on both:
 
 | You want | Side | How |
 |---|---|---|
-| Sell XMR / buy BTC | maker (your ASB) | `sellXmr(xmr, limit)` / `buyBtc(btc, limit)`. The ASB's quote is set to your limit. |
+| Sell an exact amount of XMR | maker (your ASB) | `sellXmrExact(xmr, limit)`. Sells at the market price, never below your limit; the BTC target follows the price. |
+| Sell XMR / buy BTC, sized in BTC | maker (your ASB) | `sellXmr(xmr, limit)` (target `xmr × limit` BTC) / `buyBtc(btc, limit)`. When the market is above your limit you get that BTC for *less* XMR. |
 | Buy XMR / sell BTC | taker (patched CLI) | `buyXmr(xmr, limit)` / `sellBtc(btc, limit)`. Runs `swap buy-xmr`, which takes the cheapest maker at or below your limit. |
 | Cancel | both | Maker: stops quoting. Taker: stops the CLI, as long as no maker has been chosen yet. |
 | Open orders | both | Kept in a JSON file, matched against the ASB's swaps and the CLI's log. |
@@ -44,6 +49,10 @@ Rules per side:
 - If the quote is just too high (more than `repriceTolerance` = 0.5% above target), the ASB is reconfigured at most once every `minRestartInterval` (15 min).
 - If the market is above your limit, `ask_spread` becomes 0 and you sell at market price.
 
+**After a restart** the API waits until the ASB can quote again (its Monero wallet needs a moment to sync; up to `restartWaitTimeout`). A restart is postponed while a swap is between its start and the taker's BTC lock (up to `maxRestartDeferral`, 5 min): the ASB would resume it, but there is no need to take the risk.
+
+**Net proceeds:** to collect the BTC of a swap the ASB pays a Bitcoin fee (`btc_redeem_fee`). `Order.getFilledNetBtc()` and `getNetAveragePrice()` show what you actually received; `toString()` prints both.
+
 **Overfill risk:** the ASB does not know your order size. If two takers start a swap at the same moment, together they can take up to one swap more than what was left of the order. To limit this, keep the max swap size small, or keep only the XMR you want to sell in the ASB wallet.
 
 ## Key storage
@@ -52,7 +61,7 @@ The ASB and the `swap` CLI keep `seed.pem` and their wallets **unencrypted** on 
 
 ## Setup
 
-1. **Run an ASB.** The easiest way is eigenwallet's `orchestrator`, which sets up bitcoind, electrs, monerod and the asb in Docker. Generate the RPC password file with `orchestrator gen-rpc-auth`. Start on **testnet**.
+1. **Run an ASB.** Without Docker: run the `asb` binary as a systemd user service with its keys in an encrypted vault, as described in [`deploy/README.md`](deploy/README.md); the [`examples/`](examples/README.md) use that layout. With Docker: eigenwallet's `orchestrator` sets up bitcoind, electrs, monerod and the asb. Generate the RPC password file with `orchestrator gen-rpc-auth`. Start on **testnet**.
 
 2. **Expose the RPC port to the host.** The orchestrator's compose file does not publish port 9944. Add a `docker-compose.override.yml` next to `docker-compose.yml`:
    ```yaml
@@ -73,7 +82,8 @@ The ASB and the `swap` CLI keep `seed.pem` and their wallets **unencrypted** on 
 ## Usage
 
 ```java
-AsbRpcClient rpc = new AsbRpcClient(URI.create("http://127.0.0.1:9944"), password);
+// password from ASB_RPC_PASSWORD_FILE or ASB_RPC_PASSWORD, else a dialog (Eclipse) or a terminal prompt
+AsbRpcClient rpc = RpcPassword.connect(URI.create("http://127.0.0.1:9944"));
 AsbConfigFile config = new AsbConfigFile(Path.of("/opt/eigenwallet/config.toml"));
 AsbRestarter restarter = AsbRestarter.command(
         List.of("docker", "compose", "-f", "/opt/eigenwallet/docker-compose.yml", "restart", "asb"));
@@ -83,20 +93,43 @@ try (EigenwalletTradingApi api = new EigenwalletTradingApi(rpc, config, restarte
     api.addListener(order -> System.out.println(order));
     api.start(Duration.ofSeconds(30));             // sync fills and prices in the background
 
-    // Sell 0.5 XMR at 0.0042 BTC/XMR or better, single swaps 0.001–0.01 BTC
-    Order order = api.sellXmr(new BigDecimal("0.5"), new BigDecimal("0.0042"),
-                              new BigDecimal("0.001"), new BigDecimal("0.01"));
-    // or the same trade expressed in BTC:
+    // Sell exactly 0.5 XMR at the market price, never below 0.0042 BTC/XMR, single swaps 0.001–0.01 BTC
+    Order order = api.sellXmrExact(new BigDecimal("0.5"), new BigDecimal("0.0042"),
+                                   new BigDecimal("0.001"), new BigDecimal("0.01"));
+    // or sized in BTC: receive 0.0021 BTC, at 0.0042 BTC/XMR or better
     // api.buyBtc(new BigDecimal("0.0021"), new BigDecimal("0.0042"));
 
     List<Order> open = api.getOpenOrders();
     api.cancel(order.getId());
 
     // Plain RPC is always available
-    long xmr = rpc.moneroBalancePico();
+    BigDecimal xmr = rpc.moneroBalanceXmr();
+    BigDecimal btc = rpc.bitcoinBalanceBtc();       // syncs the ASB's Bitcoin wallet first
     List<AsbRpcClient.Swap> swaps = rpc.getSwaps();
 }
 ```
+
+### Health check
+
+```java
+AsbHealth health = AsbHealth.check(rpc, "5.2.0");   // the version you run; null skips the version check
+System.out.print(health.report());
+```
+
+It reports: reachable, peer id, quote, balances, rendezvous registrations, the Tor onion service, addresses, connections, running swaps, and whether a newer eigenwallet release exists. `problems()` lists what needs attention (for example "not registered at any rendezvous point", or an onion service that is down while the ASB has only an onion address); `notes()` lists what is fine but worth knowing.
+
+### Errors
+
+Everything throws `EigenwalletException`. `getReason()` tells what kind:
+
+| Reason | Meaning |
+|---|---|
+| `UNREACHABLE` | Nothing answers on the RPC port: the ASB is not running, or the vault is locked. Temporary. |
+| `NOT_READY` | The ASB runs but cannot answer yet, for example "Wallet is not synchronized" right after a start. Temporary. |
+| `UNAUTHORIZED` | Wrong RPC password. |
+| `RPC_ERROR` | Any other error from the ASB. |
+
+`isTemporary()` is true for the first two. The background sync logs those in one line and retries; only when they keep coming back does it log the full stack trace. An order's message (`Order.getMessage()`) shows the last problem and is cleared once things work again.
 
 ### Buying XMR (taker)
 
@@ -129,6 +162,17 @@ Options (swap size defaults, buffer, tolerance, restart interval) are set with `
 ### TakerCli directly
 
 `TakerCli.startBuyXmr(...)` returns a `BuyXmrProcess` that reports stage, deposit address, chosen maker, locked amount and final state. `history`/`historyEntries`, `resume`, `cancelAndRefund`, `balance` and `withdrawBtc` are there too. Don't use the CLI while the GUI has the same data directory open.
+
+## Changes
+
+**0.2.0**
+- `sellXmrExact`: sell an exact XMR amount at the market price, never below the limit.
+- Net proceeds after the redeem fee on orders; amounts printed without exponent (`0.00000000`, not `0E-8`).
+- `RpcPassword`, `AsbHealth`, `moneroBalanceXmr()`, `bitcoinBalanceBtc()`.
+- `EigenwalletException.getReason()`; temporary errors are logged in one line; stale order messages are cleared.
+- After a restart, wait until the ASB can quote; postpone a restart while a swap waits for the taker's BTC lock.
+- `TradingOptions` has a new field `maxRestartDeferral` (code that calls its constructor directly must add it).
+- `examples/` and new scripts in `deploy/`: `asb-login`, `market-offers`, `vault-backup.sh`; `eigenwallet-lock` checks the ASB's swaps.
 
 ## Build
 

@@ -34,6 +34,15 @@ public final class FakeAsb implements AutoCloseable {
     public volatile long xmrBalancePico = 50 * Units.PICO_PER_XMR;
     public final List<ObjectNode> swaps = new ArrayList<>();
     public volatile int restarts;
+    /** When set, get_current_quote answers with this JSON-RPC error message ({@link #quoteErrorsLeft} times). */
+    public volatile String quoteError;
+    public volatile int quoteErrorsLeft;
+    public volatile long btcBalanceSats = 151_375;
+    public volatile int refreshes;
+    public volatile boolean registered = true;
+    public volatile boolean onionReachable = true;
+    public volatile String onionProblem;
+    public volatile int connections = 16;
     public volatile String lastAuthHeader;
 
     private AsbConfigFile.MakerSettings loaded;
@@ -121,8 +130,21 @@ public final class FakeAsb implements AutoCloseable {
         String method = request.path("method").asText();
         ObjectNode result = MAPPER.createObjectNode();
         switch (method) {
-            case "check_connection" -> response.putNull("result");
+            case "check_connection", "refresh_bitcoin_wallet" -> {
+                if (method.equals("refresh_bitcoin_wallet")) {
+                    refreshes++;
+                }
+                response.putNull("result");
+            }
             case "get_current_quote" -> {
+                if (quoteError != null && quoteErrorsLeft > 0) {
+                    quoteErrorsLeft--;
+                    ObjectNode error = MAPPER.createObjectNode();
+                    error.put("code", -32000);
+                    error.put("message", quoteError);
+                    response.set("error", error);
+                    break;
+                }
                 result.put("price", askSats());
                 long max = Units.btcToSats(loaded.maxBuyBtc());
                 result.put("min_quantity", max == 0 ? 0 : Units.btcToSats(loaded.minBuyBtc()));
@@ -133,6 +155,48 @@ public final class FakeAsb implements AutoCloseable {
                 ArrayNode arr = MAPPER.createArrayNode();
                 swaps.forEach(s -> arr.add(s.deepCopy()));
                 response.set("result", arr);
+            }
+            case "bitcoin_balance" -> {
+                result.put("balance", btcBalanceSats);
+                response.set("result", result);
+            }
+            case "peer_id" -> {
+                result.put("peer_id", "12D3KooWfake");
+                response.set("result", result);
+            }
+            case "active_connections" -> {
+                result.put("connections", connections);
+                response.set("result", result);
+            }
+            case "multiaddresses" -> {
+                ArrayNode arr = MAPPER.createArrayNode();
+                arr.add("/onion3/fakefakefake:9939");
+                result.set("multiaddresses", arr);
+                response.set("result", result);
+            }
+            case "registration_status" -> {
+                ArrayNode arr = MAPPER.createArrayNode();
+                for (String rp : List.of("/dns4/a/tcp/443/wss/p2p/A", "/dns4/a/tcp/443/wss/p2p/A",
+                        "/dns4/b/tcp/443/wss/p2p/B")) {
+                    ObjectNode r = MAPPER.createObjectNode();
+                    r.put("address", rp);
+                    r.put("connection", registered ? "Connected" : "Disconnected");
+                    r.put("registration", registered ? "Registered" : "RegisterOnceConnected");
+                    arr.add(r);
+                }
+                result.set("registrations", arr);
+                response.set("result", result);
+            }
+            case "onion_service_status" -> {
+                result.put("state", onionReachable ? (onionProblem == null ? "Running" : "DegradedReachable")
+                        : "Broken");
+                result.put("reachable", onionReachable);
+                if (onionProblem != null) {
+                    result.put("problem", onionProblem);
+                } else {
+                    result.putNull("problem");
+                }
+                response.set("result", result);
             }
             case "monero_balance" -> {
                 result.put("balance", xmrBalancePico);

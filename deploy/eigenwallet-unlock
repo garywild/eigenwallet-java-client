@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # Unlocks the eigenwallet vault (asks for its password) and starts the asb service, if installed.
+#   --no-asb   only unlock, do not start the ASB
 set -euo pipefail
+
+START_ASB=yes
+[ "${1:-}" = "--no-asb" ] && START_ASB=no
+RPC_PORT="${RPC_PORT:-9944}"
 
 VAULT_ENC="${VAULT_ENC:-$HOME/.eigenwallet-vault.enc}"
 VAULT="${VAULT:-$HOME/eigenwallet-vault}"
@@ -12,7 +17,21 @@ else
   echo "Vault unlocked: $VAULT"
 fi
 
-if systemctl --user cat asb >/dev/null 2>&1; then
+if [ "$START_ASB" = yes ] && systemctl --user cat asb >/dev/null 2>&1; then
   systemctl --user start asb
-  echo "asb service started (logs: journalctl --user -u asb -f)"
+  echo "asb service starting (logs: journalctl --user -u asb -f)"
+  # Wait until the RPC port listens, so you know it came up.
+  for _ in $(seq 1 60); do
+    if (exec 3<>"/dev/tcp/127.0.0.1/$RPC_PORT") 2>/dev/null; then
+      echo "ASB is up (RPC on 127.0.0.1:$RPC_PORT). It needs a minute more before it can quote."
+      exit 0
+    fi
+    if ! systemctl --user is-active --quiet asb; then
+      echo "ERROR: the asb service stopped. Last log lines:" >&2
+      journalctl --user -u asb -n 15 --no-pager -o cat >&2 || true
+      exit 1
+    fi
+    sleep 2
+  done
+  echo "WARNING: the ASB does not answer on port $RPC_PORT after 2 minutes. Check: journalctl --user -u asb -f" >&2
 fi

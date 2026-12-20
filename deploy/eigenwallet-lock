@@ -1,14 +1,26 @@
 #!/usr/bin/env bash
 # Stops the asb service and locks the eigenwallet vault.
 #
-# Refuses while a swap CLI process (buy-xmr / resume / cancel-and-refund) is running. For the ASB it
-# asks for confirmation: stopping it in the middle of a swap is safe only if it is started again well
-# before the swap's timelocks expire. Check for running swaps first (OpenOrders, or the asb logs).
-#   --yes   skip the confirmation (the swap CLI check still applies)
+# Refuses while
+#   - a swap CLI process (buy-xmr / resume / cancel-and-refund) is running, or
+#   - the ASB has unfinished swaps (asked over RPC with asb-rpc; uses ASB_RPC_PASSWORD or asks for it).
+# Stopping the ASB in the middle of a swap is only safe if it is started again well before the swap's
+# timelocks expire (about 5 hours after the taker locked the BTC), and the keys of a running swap exist
+# only in the vault.
+#   --yes     skip the confirmation (the checks still apply)
+#   --force   lock even with unfinished ASB swaps (asks you to type FORCE)
 set -euo pipefail
 
 VAULT="${VAULT:-$HOME/eigenwallet-vault}"
-YES="${1:-}"
+YES=""
+FORCE=""
+for arg in "$@"; do
+  case "$arg" in
+    --yes) YES="--yes";;
+    --force) FORCE="--force";;
+    *) echo "usage: $0 [--yes] [--force]" >&2; exit 2;;
+  esac
+done
 
 if ! mountpoint -q "$VAULT"; then
   echo "Vault already locked."
@@ -19,6 +31,33 @@ if pgrep -f '(^|/)swap .*(buy-xmr|resume|cancel-and-refund)' >/dev/null; then
   echo "ERROR: a swap CLI process is running (a buy may be in progress). Not locking." >&2
   pgrep -af '(^|/)swap ' >&2 || true
   exit 1
+fi
+
+# Unfinished swaps of the ASB (only checkable while it runs).
+ASB_RPC_CMD="${ASB_RPC_CMD:-$(command -v asb-rpc || echo "$HOME/bin/asb-rpc")}"
+if systemctl --user is-active --quiet asb 2>/dev/null || pgrep -f '(^|/)asb .*start' >/dev/null; then
+  if [ -x "$ASB_RPC_CMD" ] && command -v jq >/dev/null; then
+    if swaps="$("$ASB_RPC_CMD" get_swaps 2>/dev/null)"; then
+      unfinished="$(jq -r '.[] | select(.completed | not) | "  \(.swap_id)  \(.state)"' <<<"$swaps")"
+      if [ -n "$unfinished" ]; then
+        echo "The ASB has unfinished swaps:" >&2
+        echo "$unfinished" >&2
+        if [ "$FORCE" != "--force" ]; then
+          echo "ERROR: not locking. Let them finish first (asb-rpc get_swaps), or use --force." >&2
+          exit 1
+        fi
+        read -r -p "Lock anyway? The ASB must be back well within ~5 hours. Type FORCE: " answer
+        [ "$answer" = "FORCE" ] || { echo "Aborted."; exit 1; }
+        YES="--yes"
+      else
+        echo "OK    no unfinished ASB swaps"
+      fi
+    else
+      echo "WARNING: could not ask the ASB for its swaps (asb-rpc failed). Check them yourself." >&2
+    fi
+  else
+    echo "WARNING: asb-rpc or jq not found; cannot check the ASB's swaps. Check them yourself." >&2
+  fi
 fi
 
 if systemctl --user is-active --quiet asb 2>/dev/null; then

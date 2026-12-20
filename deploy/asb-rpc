@@ -6,7 +6,8 @@
 #   asb-rpc get_current_quote
 #   asb-rpc <methode> '<params als JSON>'
 #
-# Wachtwoord: uit $ASB_RPC_PASSWORD, anders wordt erom gevraagd (onzichtbaar).
+# Wachtwoord: uit $ASB_RPC_PASSWORD (zet het met: . ~/bin/asb-login), of uit het bestand in
+# $ASB_RPC_PASSWORD_FILE, anders wordt erom gevraagd (onzichtbaar).
 # Bij een fout wachtwoord mag je het nog 2 keer proberen.
 # Adres/poort: $ASB_RPC_URL (standaard http://127.0.0.1:9944).
 set -uo pipefail
@@ -32,6 +33,10 @@ ask_password() {
 
 PASS="${ASB_RPC_PASSWORD:-}"
 FROM_ENV=1
+if [[ -z "$PASS" && -n "${ASB_RPC_PASSWORD_FILE:-}" ]]; then
+  [[ -r "$ASB_RPC_PASSWORD_FILE" ]] || { echo "Fout: kan $ASB_RPC_PASSWORD_FILE niet lezen." >&2; exit 2; }
+  PASS="$(cat -- "$ASB_RPC_PASSWORD_FILE")"   # $(...) haalt een afsluitende regelovergang al weg
+fi
 if [[ -z "$PASS" ]]; then FROM_ENV=0; ask_password; fi
 
 BODY=$(jq -cn --arg m "$METHOD" --argjson p "$PARAMS" \
@@ -62,7 +67,8 @@ for attempt in 1 2 3; do
   if [[ "$CODE" == 401 || "$CODE" == 403 ]]; then
     echo "✗ Wachtwoord geweigerd (HTTP $CODE)." >&2
     if (( FROM_ENV )); then
-      echo "  Het wachtwoord in ASB_RPC_PASSWORD klopt niet. Wis het met: unset ASB_RPC_PASSWORD" >&2
+      echo "  Het opgeslagen wachtwoord (ASB_RPC_PASSWORD of het bestand) klopt niet." >&2
+      echo "  Opnieuw invoeren: . ~/bin/asb-login" >&2
       exit 4
     fi
     if (( attempt < 3 )); then

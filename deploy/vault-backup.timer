@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly backup of the encrypted eigenwallet vault
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5min
+# catch up after the computer was off
+Persistent=true
+
+[Install]
+WantedBy=timers.target

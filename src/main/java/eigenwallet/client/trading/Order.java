@@ -33,9 +33,18 @@ public class Order {
     private long minSwapSats;
     private long maxSwapSats;
 
+    /**
+     * SELL_XMR placed with {@code sellXmrExact}: the XMR to sell in total, in piconero. The BTC target is then
+     * recomputed from the market price on every sync. 0 for orders sized in BTC.
+     */
+    private long targetXmrPico;
+
     private long filledBtcSats;
     private long filledXmrPico;
+    /** SELL_XMR: the ASB's Bitcoin fees for collecting the BTC of the filled swaps (redeem fees). */
+    private long filledFeeSats;
     private long pendingBtcSats;
+    private long pendingXmrPico;
 
     /** Swaps that already existed when the order went live; they never count toward it. */
     private Set<String> preexistingSwapIds = new LinkedHashSet<>();
@@ -106,6 +115,36 @@ public class Order {
             return null;
         }
         return getFilledBtc().divide(getFilledXmr(), 8, java.math.RoundingMode.HALF_UP);
+    }
+
+    /**
+     * SELL_XMR: the BTC you actually received, after the ASB's Bitcoin fee for collecting it (the swap amount minus
+     * the redeem fee). For BUY_XMR the same as {@link #getFilledBtc()}.
+     */
+    @JsonIgnore
+    public BigDecimal getFilledNetBtc() {
+        return Units.satsToBtc(filledBtcSats - filledFeeSats);
+    }
+
+    /** {@link #getAveragePrice()} after fees, or {@code null} when nothing is filled yet. */
+    @JsonIgnore
+    public BigDecimal getNetAveragePrice() {
+        if (filledXmrPico == 0) {
+            return null;
+        }
+        return getFilledNetBtc().divide(getFilledXmr(), 8, java.math.RoundingMode.HALF_UP);
+    }
+
+    /** {@code true} for a sell order with a fixed XMR amount ({@code sellXmrExact}). */
+    @JsonIgnore
+    public boolean isSizedInXmr() {
+        return targetXmrPico > 0;
+    }
+
+    /** XMR still to sell for an order sized in XMR, not counting swaps in progress (piconero). */
+    @JsonIgnore
+    public long getRemainingXmrPico() {
+        return Math.max(0, targetXmrPico - filledXmrPico - pendingXmrPico);
     }
 
     // ---------------------------------------------------------------- accessors
@@ -198,6 +237,30 @@ public class Order {
         this.filledXmrPico = filledXmrPico;
     }
 
+    public long getTargetXmrPico() {
+        return targetXmrPico;
+    }
+
+    public void setTargetXmrPico(long targetXmrPico) {
+        this.targetXmrPico = targetXmrPico;
+    }
+
+    public long getFilledFeeSats() {
+        return filledFeeSats;
+    }
+
+    public void setFilledFeeSats(long filledFeeSats) {
+        this.filledFeeSats = filledFeeSats;
+    }
+
+    public long getPendingXmrPico() {
+        return pendingXmrPico;
+    }
+
+    public void setPendingXmrPico(long pendingXmrPico) {
+        this.pendingXmrPico = pendingXmrPico;
+    }
+
     public long getPendingBtcSats() {
         return pendingBtcSats;
     }
@@ -257,12 +320,36 @@ public class Order {
 
     @Override
     public String toString() {
-        return "Order{" + id + " " + side + " " + status
-                + " target=" + getTargetBtc() + " BTC @ " + (side == OrderSide.BUY_XMR ? "<= " : ">= ")
-                + getLimitPrice() + " BTC/XMR"
-                + (depositAddress != null && status == OrderStatus.OPEN ? " deposit=" + depositAddress : "")
-                + " filled=" + getFilledBtc() + " BTC / " + getFilledXmr() + " XMR"
-                + " pending=" + Units.satsToBtc(pendingBtcSats) + " BTC"
-                + " swaps=" + swapIds.size() + (message != null ? " (" + message + ")" : "") + "}";
+        StringBuilder b = new StringBuilder("Order{").append(id).append(' ').append(side).append(' ').append(status);
+        if (isSizedInXmr()) {
+            b.append(" target=").append(Units.picoToXmr(targetXmrPico).toPlainString()).append(" XMR (~")
+                    .append(getTargetBtc().toPlainString()).append(" BTC)");
+        } else {
+            b.append(" target=").append(getTargetBtc().toPlainString()).append(" BTC");
+        }
+        b.append(" @ ").append(side == OrderSide.BUY_XMR ? "<= " : ">= ").append(getLimitPrice().toPlainString())
+                .append(" BTC/XMR");
+        if (depositAddress != null && status == OrderStatus.OPEN) {
+            b.append(" deposit=").append(depositAddress);
+        }
+        b.append(" filled=").append(getFilledBtc().toPlainString()).append(" BTC / ")
+                .append(getFilledXmr().toPlainString()).append(" XMR");
+        if (filledFeeSats > 0) {
+            b.append(" (net ").append(getFilledNetBtc().toPlainString()).append(" BTC after ")
+                    .append(filledFeeSats).append(" sat fee");
+            BigDecimal net = getNetAveragePrice();
+            if (net != null) {
+                b.append(", net price ").append(net.toPlainString());
+            }
+            b.append(')');
+        }
+        if (pendingBtcSats > 0) {
+            b.append(" pending=").append(Units.satsToBtc(pendingBtcSats).toPlainString()).append(" BTC");
+        }
+        b.append(" swaps=").append(swapIds.size());
+        if (message != null) {
+            b.append(" (").append(message).append(')');
+        }
+        return b.append('}').toString();
     }
 }

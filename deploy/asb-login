@@ -1,0 +1,63 @@
+# asb-login — vraagt één keer het ASB RPC-wachtwoord en bewaart het in deze terminal.
+#
+# Gebruik (let op de punt en de spatie aan het begin):
+#
+#   . ~/bin/asb-login
+#
+# Daarna gebruiken asb-rpc, market-offers en je Java-programma's die je vanuit deze terminal start het
+# wachtwoord vanzelf (variabele ASB_RPC_PASSWORD). Sluit je de terminal, dan is het weg.
+# Het wachtwoord wordt meteen gecontroleerd; bij een tikfout mag je het nog 2 keer proberen.
+# Dit is het RPC-wachtwoord van gen-rpc-auth, niet je kluiswachtwoord.
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  echo "Gebruik:  . ${BASH_SOURCE[0]}   (met een punt en een spatie ervoor)" >&2
+  echo "Zonder de punt verdwijnt het wachtwoord meteen weer na afloop van dit script." >&2
+  exit 2
+fi
+
+_asb_login() {
+  local rpc rc
+  rpc="$(command -v asb-rpc || true)"
+  [ -n "$rpc" ] || rpc="$(dirname -- "${BASH_SOURCE[0]}")/asb-rpc"
+  [ -x "$rpc" ] || rpc="$HOME/bin/asb-rpc"
+  if [ ! -x "$rpc" ]; then
+    echo "✗ asb-rpc niet gevonden. Installeer het: install -m 700 deploy/asb-rpc ~/bin/" >&2
+    return 2
+  fi
+
+  for _ in 1 2 3; do
+    unset ASB_RPC_PASSWORD
+    read -r -s -p "ASB RPC-wachtwoord: " ASB_RPC_PASSWORD </dev/tty
+    echo >&2
+    if [ -z "$ASB_RPC_PASSWORD" ]; then
+      echo "✗ Niets ingevoerd." >&2
+      continue
+    fi
+    export ASB_RPC_PASSWORD
+    "$rpc" check_connection >/dev/null 2>&1
+    rc=$?
+    case "$rc" in
+      0)
+        echo "✓ Wachtwoord klopt. Het blijft bewaard zolang deze terminal openstaat." >&2
+        return 0
+        ;;
+      4)
+        echo "✗ Wachtwoord geweigerd. Let op: het RPC-wachtwoord van gen-rpc-auth, niet je kluiswachtwoord." >&2
+        ;;
+      3)
+        echo "! De ASB is niet bereikbaar, dus het wachtwoord kon niet gecontroleerd worden." >&2
+        echo "  Het is wel bewaard. Start de ASB (systemctl --user start asb) en probeer: asb-rpc peer_id" >&2
+        return 0
+        ;;
+      *)
+        echo "! Controle mislukt (code $rc). Het wachtwoord is bewaard; probeer: asb-rpc peer_id" >&2
+        return 0
+        ;;
+    esac
+  done
+  unset ASB_RPC_PASSWORD
+  echo "✗ 3 keer fout — gestopt. Niets bewaard." >&2
+  return 4
+}
+
+_asb_login

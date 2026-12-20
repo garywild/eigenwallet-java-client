@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# market-offers — toont alle makers (aanbieders van XMR) met hun prijs, van goedkoop naar duur, met
+# "<== JIJ" achter je eigen ASB. Zo zie je wat kopers zien.
+#
+#   market-offers              zoekt 120 seconden
+#   market-offers 60           zoekt 60 seconden
+#
+# Gebruikt de aangepaste swap CLI (list-sellers) via Tor, net als de eigenwallet-app. De kluis moet open zijn
+# (de swap CLI bewaart zijn gegevens daarin).
+#
+# Instellingen (omgevingsvariabelen, standaard tussen haakjes):
+#   SWAP_BIN      (~/eigenwallet-mainnet/taker/swap)
+#   TAKER_DATA    (~/eigenwallet-mainnet/taker-data)
+#   ELECTRUM_RPC  (ssl://electrum.blockstream.info:50002,ssl://bitcoin.stackwallet.com:50002,tcp://electrum.eigenwallet.org:22293)
+#   MY_PEER_ID    je eigen peer-id; anders opgevraagd met asb-rpc (vraagt om het RPC-wachtwoord als
+#                 ASB_RPC_PASSWORD niet gezet is; draait de ASB niet, dan wordt niets gemarkeerd)
+set -uo pipefail
+
+SWAP_BIN="${SWAP_BIN:-$HOME/eigenwallet-mainnet/taker/swap}"
+TAKER_DATA="${TAKER_DATA:-$HOME/eigenwallet-mainnet/taker-data}"
+ELECTRUM_RPC="${ELECTRUM_RPC:-ssl://electrum.blockstream.info:50002,ssl://bitcoin.stackwallet.com:50002,tcp://electrum.eigenwallet.org:22293}"
+SECONDS_TO_SEARCH="${1:-120}"
+
+die() { echo "✗ $*" >&2; exit 1; }
+
+[[ "$SECONDS_TO_SEARCH" =~ ^[0-9]+$ ]] || die "Gebruik: market-offers [seconden]"
+command -v jq >/dev/null || die "jq ontbreekt: sudo apt install -y jq"
+command -v column >/dev/null || die "column ontbreekt: sudo apt install -y bsdextrautils"
+[ -x "$SWAP_BIN" ] || die "swap CLI niet gevonden op $SWAP_BIN (zet SWAP_BIN)"
+[ -e "$TAKER_DATA" ] || die "$TAKER_DATA bestaat niet — is de kluis open? (eigenwallet-unlock)"
+
+# Eigen peer-id, om jezelf te markeren.
+MY_PEER_ID="${MY_PEER_ID:-}"
+if [ -z "$MY_PEER_ID" ]; then
+  rpc="$(command -v asb-rpc || echo "$HOME/bin/asb-rpc")"
+  if [ -x "$rpc" ]; then
+    MY_PEER_ID="$("$rpc" peer_id 2>/dev/null | jq -r '.peer_id // empty' 2>/dev/null || true)"
+  fi
+  [ -n "$MY_PEER_ID" ] || echo "(eigen peer-id onbekend: je eigen ASB wordt niet gemarkeerd)" >&2
+fi
+
+electrum=()
+IFS=',' read -r -a urls <<<"$ELECTRUM_RPC"
+for u in "${urls[@]}"; do electrum+=(--electrum-rpc "$u"); done
+
+log="$(mktemp)"
+trap 'rm -f "$log"; [ -n "${pid:-}" ] && kill "$pid" 2>/dev/null' EXIT
+
+"$SWAP_BIN" -d "$TAKER_DATA" --json list-sellers --duration-seconds "$SECONDS_TO_SEARCH" --enable-tor \
+  "${electrum[@]}" >"$log" 2>&1 &
+pid=$!
+
+start=$(date +%s)
+while kill -0 "$pid" 2>/dev/null; do
+  found="$(grep '"sellers"' "$log" | tail -n 1 | jq '.sellers | length' 2>/dev/null || echo 0)"
+  printf '\rZoeken... %3ss van %ss, %s makers gevonden ' "$(( $(date +%s) - start ))" "$SECONDS_TO_SEARCH" \
+    "${found:-0}" >&2
+  sleep 2
+done
+echo >&2
+wait "$pid"
+status=$?
+pid=""
+
+last="$(grep '"sellers"' "$log" | tail -n 1)"
+if [ -z "$last" ]; then
+  echo "✗ Geen makers gevonden (code $status). Laatste meldingen:" >&2
+  grep -i -E '"level":"(ERROR|WARN)"' "$log" | tail -n 10 | jq -r '"  \(.fields.message // .) \(.fields.err // "")"' \
+    >&2 2>/dev/null || tail -n 10 "$log" >&2
+  exit 1
+fi
+
+jq -r --arg me "$MY_PEER_ID" '
+  ["PRIJS_BTC/XMR", "MIN_BTC", "MAX_BTC", "PEER-ID"],
+  (.sellers
+   | map(select(.price_sat != null))
+   | sort_by(.price_sat)[]
+   | [ (.price_sat / 1e8 | tostring),
+       (if (.max_quantity_sat // 0) == 0 then "-" else (.min_quantity_sat / 1e8 | tostring) end),
+       (if (.max_quantity_sat // 0) == 0 then "geen voorraad" else (.max_quantity_sat / 1e8 | tostring) end),
+       (.peer_id + (if .peer_id == $me then "   <== JIJ" else "" end)) ])
+  | @tsv' <<<"$last" | column -t -s $'\t'
+
+total="$(jq '.sellers | length' <<<"$last")"
+if [ -n "$MY_PEER_ID" ] && ! jq -e --arg me "$MY_PEER_ID" '.sellers | any(.peer_id == $me)' <<<"$last" >/dev/null; then
+  echo
+  echo "! Je eigen ASB ($MY_PEER_ID) staat er niet tussen ($total makers gevonden)."
+  echo "  Controleer: asb-rpc registration_status   en   asb-rpc onion_service_status"
+fi

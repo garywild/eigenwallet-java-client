@@ -77,6 +77,12 @@ public class EigenwalletTradingApi implements AutoCloseable {
     private final List<Consumer<Order>> listeners = new CopyOnWriteArrayList<>();
 
     private Instant lastRestart = Instant.EPOCH;
+    /** Sync failures in a row; temporary ones are logged in one line until there are many. */
+    private int syncFailures;
+
+    static final String MSG_NOT_READY = "ASB not ready yet: ";
+    static final String MSG_REPRICE_FAILED = "Repricing failed: ";
+    private static final int QUIET_FAILURES = 5;
     private ScheduledExecutorService scheduler;
 
     private TakerCli taker;
@@ -155,8 +161,10 @@ public class EigenwalletTradingApi implements AutoCloseable {
     // ================================================================ placing orders
 
     /**
-     * Sell {@code xmrAmount} XMR for BTC at {@code limitPrice} BTC per XMR or better.
-     * The order's BTC target is {@code xmrAmount * limitPrice}.
+     * Sell XMR for BTC at {@code limitPrice} BTC per XMR or better, <b>sized in BTC</b>: the order's BTC target is
+     * {@code xmrAmount * limitPrice}. The ASB sells at the market price when that is above the limit, so you then
+     * receive that BTC target for <i>less</i> than {@code xmrAmount} XMR. Use {@link #sellXmrExact} to sell an exact
+     * amount of XMR instead.
      */
     public Order sellXmr(BigDecimal xmrAmount, BigDecimal limitPrice) {
         return sellXmr(xmrAmount, limitPrice, options.defaultMinSwapBtc(), options.defaultMaxSwapBtc());
@@ -166,7 +174,43 @@ public class EigenwalletTradingApi implements AutoCloseable {
     public Order sellXmr(BigDecimal xmrAmount, BigDecimal limitPrice, BigDecimal minSwapBtc, BigDecimal maxSwapBtc) {
         requirePositive(xmrAmount, "xmrAmount");
         requirePositive(limitPrice, "limitPrice");
-        return place(xmrAmount.multiply(limitPrice, MC), limitPrice, minSwapBtc, maxSwapBtc);
+        return place(xmrAmount.multiply(limitPrice, MC), limitPrice, minSwapBtc, maxSwapBtc, 0);
+    }
+
+    /**
+     * Sell (about) exactly {@code xmrAmount} XMR, never below {@code limitPrice} BTC per XMR. The BTC target follows
+     * the market price: on every {@link #sync()} it is recomputed as what is filled plus the XMR still to sell times
+     * the ASB's current price. If the price drops between two syncs, a swap can take slightly more XMR than was
+     * left (at most the price change since the last sync); the order stops once less than one minimum swap is left.
+     */
+    public Order sellXmrExact(BigDecimal xmrAmount, BigDecimal limitPrice) {
+        return sellXmrExact(xmrAmount, limitPrice, options.defaultMinSwapBtc(), options.defaultMaxSwapBtc());
+    }
+
+    /** As {@link #sellXmrExact(BigDecimal, BigDecimal)}, with the single-swap size range in BTC. */
+    public Order sellXmrExact(BigDecimal xmrAmount, BigDecimal limitPrice, BigDecimal minSwapBtc,
+                              BigDecimal maxSwapBtc) {
+        requirePositive(xmrAmount, "xmrAmount");
+        requirePositive(limitPrice, "limitPrice");
+        requireMaker();
+        BigDecimal price = expectedPrice(limitPrice);
+        return place(xmrAmount.multiply(price, MC), limitPrice, minSwapBtc, maxSwapBtc, Units.xmrToPico(xmrAmount));
+    }
+
+    /** The price a taker will pay once the order is live: the market, or the limit plus buffer if that is higher. */
+    private BigDecimal expectedPrice(BigDecimal limitPrice) {
+        BigDecimal floor = limitPrice.multiply(BigDecimal.ONE.add(options.spreadBuffer()), MC);
+        try {
+            AsbRpcClient.Quote quote = rpc.getCurrentQuote();
+            if (quote.priceSats() > 0) {
+                BigDecimal reference = quote.price().divide(BigDecimal.ONE.add(config.read().askSpread()), MC);
+                return reference.max(floor);
+            }
+        } catch (EigenwalletException e) {
+            LOG.log(System.Logger.Level.INFO, "No market price yet (" + e.getMessage()
+                    + "); sizing the order at the limit price until the next sync");
+        }
+        return floor;
     }
 
     /** Buy {@code btcAmount} BTC with XMR at {@code limitPrice} BTC per XMR or better. Same trade as selling XMR. */
@@ -178,7 +222,7 @@ public class EigenwalletTradingApi implements AutoCloseable {
     public Order buyBtc(BigDecimal btcAmount, BigDecimal limitPrice, BigDecimal minSwapBtc, BigDecimal maxSwapBtc) {
         requirePositive(btcAmount, "btcAmount");
         requirePositive(limitPrice, "limitPrice");
-        return place(btcAmount, limitPrice, minSwapBtc, maxSwapBtc);
+        return place(btcAmount, limitPrice, minSwapBtc, maxSwapBtc, 0);
     }
 
     /**
@@ -348,7 +392,7 @@ public class EigenwalletTradingApi implements AutoCloseable {
     }
 
     private synchronized Order place(BigDecimal targetBtc, BigDecimal limitPrice, BigDecimal minSwapBtc,
-                                     BigDecimal maxSwapBtc) {
+                                     BigDecimal maxSwapBtc, long targetXmrPico) {
         requireMaker();
         checkVault();
         requirePositive(minSwapBtc, "minSwapBtc");
@@ -369,6 +413,7 @@ public class EigenwalletTradingApi implements AutoCloseable {
         Instant now = clock.instant();
         Order order = new Order(UUID.randomUUID(), OrderSide.SELL_XMR, Units.btcToSats(targetBtc),
                 Units.btcToSats(limitPrice), Units.btcToSats(minSwapBtc), Units.btcToSats(maxSwapBtc), now);
+        order.setTargetXmrPico(targetXmrPico);
 
         Set<String> existing = new HashSet<>();
         for (AsbRpcClient.Swap s : rpc.getSwaps()) {
@@ -471,6 +516,7 @@ public class EigenwalletTradingApi implements AutoCloseable {
      * reprices when needed and stops quoting once the order is filled.
      */
     public synchronized void sync() {
+        int failuresBefore = syncFailures;
         syncTakerOrders();
         if (rpc == null) {
             return;
@@ -489,33 +535,42 @@ public class EigenwalletTradingApi implements AutoCloseable {
             OrderStatus before = order.getStatus();
             long filledBefore = order.getFilledBtcSats();
             long pendingBefore = order.getPendingBtcSats();
+            String messageBefore = order.getMessage();
             attachAndCount(order, swaps, order.isOpen());
 
             if (order.getStatus() == OrderStatus.OPEN) {
-                if (order.getRemainingBtcSats() < order.getMinSwapSats()) {
-                    // target reached (what is left is below one swap): stop quoting
-                    stopQuoting();
-                    attachAndCount(order, swapsById(), true);
-                    order.setStatus(OrderStatus.COMPLETING);
-                } else {
-                    try {
-                        applyQuote(order, false);
-                    } catch (EigenwalletException e) {
-                        order.setMessage("Repricing failed: " + e.getMessage());
-                        LOG.log(System.Logger.Level.WARNING, "Repricing failed for " + order.getId(), e);
+                try {
+                    if (order.isSizedInXmr()) {
+                        retarget(order);
                     }
+                    if (order.getRemainingBtcSats() < order.getMinSwapSats()) {
+                        // target reached (what is left is below one swap): stop quoting
+                        stopQuoting();
+                        attachAndCount(order, swapsById(), true);
+                        order.setStatus(OrderStatus.COMPLETING);
+                    } else {
+                        applyQuote(order, false);
+                    }
+                    clearSyncMessage(order);
+                } catch (EigenwalletException e) {
+                    onSyncFailure(order, e);
                 }
             }
             if (order.getStatus() == OrderStatus.COMPLETING && order.getPendingBtcSats() == 0) {
                 order.setStatus(OrderStatus.FILLED);
+                clearSyncMessage(order);
             }
 
             if (order.getStatus() != before || order.getFilledBtcSats() != filledBefore
-                    || order.getPendingBtcSats() != pendingBefore) {
+                    || order.getPendingBtcSats() != pendingBefore
+                    || !Objects.equals(order.getMessage(), messageBefore)) {
                 save(order);
             } else {
                 store.save(order);
             }
+        }
+        if (syncFailures == failuresBefore) {
+            syncFailures = 0; // a clean round: the next temporary failure is quiet again
         }
     }
 
@@ -587,6 +642,8 @@ public class EigenwalletTradingApi implements AutoCloseable {
         scheduler.scheduleWithFixedDelay(() -> {
             try {
                 sync();
+            } catch (EigenwalletException e) {
+                logSyncFailure("eigenwallet sync failed", e);
             } catch (RuntimeException e) {
                 LOG.log(System.Logger.Level.WARNING, "eigenwallet sync failed", e);
             }
@@ -646,7 +703,9 @@ public class EigenwalletTradingApi implements AutoCloseable {
 
         long filledBtc = 0;
         long filledXmr = 0;
+        long fees = 0;
         long pending = 0;
+        long pendingXmr = 0;
         for (String id : order.getSwapIds()) {
             AsbRpcClient.Swap s = swaps.get(id);
             if (s == null) {
@@ -656,8 +715,14 @@ public class EigenwalletTradingApi implements AutoCloseable {
                 case FILLED -> {
                     filledBtc += s.btcAmountSats();
                     filledXmr += s.xmrAmountPico();
+                    if (s.state() != null && s.state().toLowerCase(java.util.Locale.ROOT).contains("redeemed")) {
+                        fees += s.btcRedeemFeeSats();
+                    }
                 }
-                case PENDING -> pending += s.btcAmountSats();
+                case PENDING -> {
+                    pending += s.btcAmountSats();
+                    pendingXmr += s.xmrAmountPico();
+                }
                 case NOT_FILLED -> {
                     // counts for nothing; the amount is available again
                 }
@@ -665,7 +730,9 @@ public class EigenwalletTradingApi implements AutoCloseable {
         }
         order.setFilledBtcSats(filledBtc);
         order.setFilledXmrPico(filledXmr);
+        order.setFilledFeeSats(fees);
         order.setPendingBtcSats(pending);
+        order.setPendingXmrPico(pendingXmr);
     }
 
     /**
@@ -733,27 +800,130 @@ public class EigenwalletTradingApi implements AutoCloseable {
         if (!config.write(settings)) {
             return;
         }
-        LOG.log(System.Logger.Level.INFO, "Restarting ASB with min_buy_btc=" + settings.minBuyBtc()
-                + " max_buy_btc=" + settings.maxBuyBtc() + " ask_spread=" + settings.askSpread());
+        waitWhileSwapsStart();
+        LOG.log(System.Logger.Level.INFO, "Restarting ASB with min_buy_btc=" + settings.minBuyBtc().toPlainString()
+                + " max_buy_btc=" + settings.maxBuyBtc().toPlainString() + " ask_spread="
+                + settings.askSpread().toPlainString());
         restarter.restart();
         lastRestart = clock.instant();
-        waitUntilReachable();
+        waitUntilReady();
     }
 
-    private void waitUntilReachable() {
-        long deadline = System.nanoTime() + options.restartWaitTimeout().toNanos();
-        while (System.nanoTime() < deadline) {
-            if (rpc.isReachable()) {
+    /** ASB swap states between the start of a swap and the taker's BTC being locked. */
+    static boolean isBeforeBtcLock(AsbRpcClient.Swap swap) {
+        if (swap.completed() || swap.state() == null) {
+            return false;
+        }
+        String state = swap.state().toLowerCase(java.util.Locale.ROOT);
+        return state.equals("started") || state.contains("lock transaction in mempool");
+    }
+
+    /**
+     * A restart right after a swap starts is survivable (the ASB resumes it) but needless risk. Waits, up to
+     * {@link TradingOptions#maxRestartDeferral()}, until no swap is between its start and the taker's BTC lock.
+     */
+    private void waitWhileSwapsStart() {
+        long deadline = System.nanoTime() + options.maxRestartDeferral().toNanos();
+        boolean logged = false;
+        while (true) {
+            List<String> starting;
+            try {
+                starting = rpc.getSwaps().stream().filter(EigenwalletTradingApi::isBeforeBtcLock)
+                        .map(AsbRpcClient.Swap::swapId).toList();
+            } catch (EigenwalletException e) {
+                return; // cannot tell; restart as before
+            }
+            if (starting.isEmpty()) {
                 return;
             }
-            try {
-                Thread.sleep(2000);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new EigenwalletException("Interrupted while waiting for the ASB", e);
+            if (System.nanoTime() >= deadline) {
+                LOG.log(System.Logger.Level.INFO, "Restarting although swap(s) " + starting
+                        + " are still waiting for the taker's BTC lock (waited " + options.maxRestartDeferral() + ")");
+                return;
             }
+            if (!logged) {
+                LOG.log(System.Logger.Level.INFO, "Restart postponed: swap(s) " + starting
+                        + " just started and wait for the taker's BTC lock");
+                logged = true;
+            }
+            sleep(Math.min(10_000, Math.max(50, options.maxRestartDeferral().toMillis() / 10)));
         }
-        throw new EigenwalletException("ASB RPC not reachable " + options.restartWaitTimeout() + " after restart");
+    }
+
+    /**
+     * After a restart: waits until the RPC answers (fails after {@link TradingOptions#restartWaitTimeout()}), then
+     * until the ASB can quote again (its Monero wallet needs a moment to sync; if that takes longer than the timeout
+     * it only logs, the next sync will pick it up).
+     */
+    private void waitUntilReady() {
+        long deadline = System.nanoTime() + options.restartWaitTimeout().toNanos();
+        while (!rpc.isReachable()) {
+            if (System.nanoTime() >= deadline) {
+                throw new EigenwalletException("ASB RPC not reachable " + options.restartWaitTimeout()
+                        + " after restart", EigenwalletException.Reason.UNREACHABLE, null, null);
+            }
+            sleep(2000);
+        }
+        while (true) {
+            try {
+                rpc.getCurrentQuote();
+                return;
+            } catch (EigenwalletException e) {
+                if (!e.isTemporary()) {
+                    return; // not a start-up problem; sync() will report it
+                }
+                if (System.nanoTime() >= deadline) {
+                    LOG.log(System.Logger.Level.INFO, "ASB restarted but cannot quote yet (" + e.getMessage()
+                            + "); continuing");
+                    return;
+                }
+            }
+            sleep(2000);
+        }
+    }
+
+    private static void sleep(long millis) {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new EigenwalletException("Interrupted while waiting for the ASB", e);
+        }
+    }
+
+    /** Recomputes the BTC target of an order sized in XMR from the ASB's current price. */
+    private void retarget(Order order) {
+        AsbRpcClient.Quote quote = rpc.getCurrentQuote();
+        if (quote.priceSats() <= 0) {
+            return;
+        }
+        long price = Math.max(quote.priceSats(), order.getLimitPriceSats());
+        long remainingBtc = BigDecimal.valueOf(order.getRemainingXmrPico()).multiply(BigDecimal.valueOf(price))
+                .movePointLeft(12).setScale(0, RoundingMode.DOWN).longValueExact();
+        order.setTargetBtcSats(order.getFilledBtcSats() + order.getPendingBtcSats() + remainingBtc);
+    }
+
+    /** Removes a not-ready or repricing message once things work again. */
+    private static void clearSyncMessage(Order order) {
+        String m = order.getMessage();
+        if (m != null && (m.startsWith(MSG_NOT_READY) || m.startsWith(MSG_REPRICE_FAILED))) {
+            order.setMessage(null);
+        }
+    }
+
+    private void onSyncFailure(Order order, EigenwalletException e) {
+        order.setMessage((e.isTemporary() ? MSG_NOT_READY : MSG_REPRICE_FAILED) + e.getMessage());
+        logSyncFailure("Repricing order " + order.getId() + " failed", e);
+    }
+
+    /** Temporary failures (ASB restarting or syncing) in one line; others, or many in a row, with the details. */
+    private void logSyncFailure(String what, EigenwalletException e) {
+        syncFailures++;
+        if (e.isTemporary() && syncFailures < QUIET_FAILURES) {
+            LOG.log(System.Logger.Level.INFO, what + ": " + e.getMessage() + " (will retry)");
+        } else {
+            LOG.log(System.Logger.Level.WARNING, what + " (" + syncFailures + " time(s) in a row)", e);
+        }
     }
 
     private void save(Order order) {

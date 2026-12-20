@@ -60,6 +60,11 @@ public class AsbRpcClient {
         this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
     }
 
+    /** The RPC endpoint this client talks to. */
+    public URI getEndpoint() {
+        return endpoint;
+    }
+
     // ---------------------------------------------------------------- response types
 
     /** The quote the ASB is currently serving to takers. */
@@ -146,12 +151,27 @@ public class AsbRpcClient {
         }
     }
 
+    /** Bitcoin balance in satoshis as last synced; call {@link #refreshBitcoinWallet()} first for a fresh value. */
     public long bitcoinBalanceSats() {
         return call("bitcoin_balance", null).path("balance").asLong();
     }
 
     public long moneroBalancePico() {
         return call("monero_balance", null).path("balance").asLong();
+    }
+
+    /** The ASB's Monero balance in XMR (total, including amounts that are still locked for 10 blocks). */
+    public BigDecimal moneroBalanceXmr() {
+        return Units.picoToXmr(moneroBalancePico());
+    }
+
+    /**
+     * The ASB's Bitcoin balance in BTC. Syncs the Bitcoin wallet first: the ASB does not do that by itself
+     * ("Skipping Bitcoin wallet sync"), so without it a recent swap may not show up yet.
+     */
+    public BigDecimal bitcoinBalanceBtc() {
+        refreshBitcoinWallet();
+        return Units.satsToBtc(bitcoinBalanceSats());
     }
 
     public String moneroAddress() {
@@ -276,15 +296,23 @@ public class AsbRpcClient {
         HttpResponse<String> response;
         try {
             response = http.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+        } catch (java.net.ConnectException | java.net.http.HttpConnectTimeoutException e) {
+            throw new EigenwalletException("ASB not reachable at " + endpoint + " (" + method + "). Is the ASB "
+                    + "running and the vault unlocked? Check: systemctl --user status asb",
+                    EigenwalletException.Reason.UNREACHABLE, null, e);
         } catch (IOException e) {
-            throw new EigenwalletException("ASB RPC " + method + " failed: " + e.getMessage(), e);
+            String detail = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            throw new EigenwalletException("ASB RPC " + method + " failed: " + detail,
+                    EigenwalletException.Reason.UNREACHABLE, null, e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new EigenwalletException("Interrupted during ASB RPC " + method, e);
         }
 
-        if (response.statusCode() == 401) {
-            throw new EigenwalletException("ASB RPC refused the password (HTTP 401)");
+        if (response.statusCode() == 401 || response.statusCode() == 403) {
+            throw new EigenwalletException("ASB RPC refused the password (HTTP " + response.statusCode()
+                    + "). Use the RPC password from gen-rpc-auth, not the vault password.",
+                    EigenwalletException.Reason.UNAUTHORIZED, null, null);
         }
         if (response.statusCode() / 100 != 2) {
             throw new EigenwalletException("ASB RPC " + method + " returned HTTP " + response.statusCode()
@@ -300,10 +328,20 @@ public class AsbRpcClient {
         JsonNode error = body.get("error");
         if (error != null && !error.isNull()) {
             Integer code = error.has("code") ? error.get("code").asInt() : null;
-            throw new EigenwalletException("ASB RPC " + method + " error: " + error.path("message").asText(),
+            String message = error.path("message").asText();
+            throw new EigenwalletException("ASB RPC " + method + " error: " + message,
+                    isNotReadyMessage(message) ? EigenwalletException.Reason.NOT_READY
+                            : EigenwalletException.Reason.RPC_ERROR,
                     code, null);
         }
         return body.path("result");
+    }
+
+    /** Errors the ASB gives while it is starting up or its wallets are still syncing. */
+    static boolean isNotReadyMessage(String message) {
+        String m = message == null ? "" : message.toLowerCase(java.util.Locale.ROOT);
+        return m.contains("not synchronized") || m.contains("not synced") || m.contains("still syncing")
+                || m.contains("unlocked monero balance") || m.contains("not ready");
     }
 
     private static <T> T convert(JsonNode node, Class<T> type) {

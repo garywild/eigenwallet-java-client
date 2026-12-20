@@ -11,7 +11,8 @@ The ASB and the `swap` CLI keep their keys (`seed.pem`, wallet files) unencrypte
 ~/.eigenwallet-vault.enc/              encrypted (what is actually on disk)
 ~/eigenwallet-vault/                   unlocked view (only after eigenwallet-unlock)
 ├── xmr-btc-swap/                      ASB keys (mainnet + testnet), CLI default dir
-└── taker-data/                        swap CLI keys (TakerCli dataDir)
+├── taker-data/                        swap CLI keys (TakerCli dataDir)
+└── orders.json                        your orders (used by the programs in examples/)
 
 ~/.local/share/xmr-btc-swap        -> ~/eigenwallet-vault/xmr-btc-swap
 ~/eigenwallet-mainnet/taker-data   -> ~/eigenwallet-vault/taker-data
@@ -24,7 +25,9 @@ All paths can be changed with environment variables. See the top of `vault-init.
 ```bash
 sudo apt install -y gocryptfs
 cd /path/to/eigenwallet-java-client
-mkdir -p ~/bin && install -m 700 deploy/eigenwallet-unlock deploy/eigenwallet-lock ~/bin/
+mkdir -p ~/bin && install -m 700 deploy/eigenwallet-unlock deploy/eigenwallet-lock deploy/asb-rpc \
+  deploy/asb-login deploy/market-offers deploy/vault-backup.sh ~/bin/
+grep -q 'HOME/bin' ~/.bashrc || echo 'export PATH="$HOME/bin:$PATH"' >> ~/.bashrc   # then open a new terminal
 
 # Stop the ASB and any swap CLI first, then choose:
 deploy/vault-init.sh --fresh   # no real funds on these keys yet: delete them, start over inside the vault (safest)
@@ -51,10 +54,11 @@ The service only starts while the vault is unlocked. `eigenwallet-unlock` starts
 
 | When | Command |
 |---|---|
-| After a reboot | `eigenwallet-unlock` (asks for the vault password, then starts the ASB) |
+| After a reboot | `eigenwallet-unlock`: asks for the vault password, starts the ASB and waits until it answers (`--no-asb` only unlocks) |
+| Before using `asb-rpc` or `market-offers` | `. ~/bin/asb-login` (with the dot): asks for the RPC password once, checks it, and keeps it for this terminal |
 | Before shutting down or leaving the machine | `eigenwallet-lock` |
 
-`eigenwallet-lock` refuses while a swap CLI process (buy-xmr / resume) is running. Before stopping the ASB it asks for confirmation: check first that no swaps are running (`OpenOrders`). A swap interrupted for long enough to pass its timelocks can cost money.
+`eigenwallet-lock` refuses while a swap CLI process (buy-xmr / resume) is running, or while the ASB has unfinished swaps (it asks the ASB with `asb-rpc`). `--force` locks anyway after you type `FORCE`: the ASB must then be back well within about 5 hours, and the keys of the running swap exist only in the vault.
 
 ## Replacing keys
 
@@ -92,9 +96,43 @@ With the vault locked, or a key directory outside it, these calls throw an `Eige
 
 ## Backup
 
-- **Ciphertext:** copy `~/.eigenwallet-vault.enc` as it is, to a USB stick or the NAS. It is encrypted, including `gocryptfs.conf`.
-- **Password or master key:** you need one of them to open the copy.
-- **Test once:** check that you can restore. Mount the copy somewhere else with `gocryptfs <copy> <empty dir>`.
+The paper seeds cover the wallets, **not a running swap**: the ASB makes its half of each swap's Monero key at random and keeps it only in its database. So back up the vault itself, regularly.
+
+`vault-backup.sh` copies the encrypted vault to a folder, for example a mounted NAS share:
+
+```bash
+vault-backup.sh /path/to/nas/eigenwallet-backups
+```
+
+- It copies **ciphertext only**: useless without the vault password or the master key, so a NAS is a fine place for it.
+- Files the ASB writes during the copy are copied again until the copy matches. Exit code 3 means a file kept changing; run it again.
+- Next to the vault it copies `config.toml`, `rpc-auth` (a hash) and `asb.service`, which you need to set things up again. No keys.
+- Each run makes a new folder `eigenwallet-vault-<date-time>`; the newest 48 are kept (`BACKUP_KEEP`).
+
+**Every hour, automatically:**
+
+```bash
+mkdir -p ~/.config/eigenwallet
+echo 'BACKUP_DIR=/path/to/nas/eigenwallet-backups' > ~/.config/eigenwallet/backup.env
+cp deploy/vault-backup.service deploy/vault-backup.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now vault-backup.timer
+systemctl --user list-timers vault-backup.timer      # next run
+journalctl --user -u vault-backup -n 5               # last result
+```
+
+The target must be mounted when the timer runs. A share opened in the file manager (`/run/user/1000/gvfs/...`) only exists while you are logged in; a permanent mount (`/etc/fstab` with cifs or nfs) also works without a login.
+
+**Restore:** stop the ASB, lock the vault, and copy the `vault` folder of a backup back to `~/.eigenwallet-vault.enc`. To only look inside: `gocryptfs <backup>/vault <empty dir>`. Test this once.
+
+## Market offers in the terminal: `market-offers`
+
+```bash
+market-offers        # searches 120 seconds
+market-offers 60
+```
+
+Lists every maker that takers can see, cheapest first, with `<== JIJ` behind your own ASB. If your ASB is missing, it says so. It uses the patched swap CLI over Tor (like the eigenwallet app), so the vault must be unlocked. Messages are in Dutch.
 
 ## Calling the ASB RPC from the terminal: `asb-rpc`
 
@@ -108,7 +146,7 @@ asb-rpc get_current_quote
 asb-rpc get_swaps
 ```
 
-- Password: taken from `ASB_RPC_PASSWORD` if set, otherwise asked for without echo. The script allows 3 attempts. This is the RPC password from `gen-rpc-auth`, not the vault password.
+- Password: taken from `ASB_RPC_PASSWORD` if set (`. ~/bin/asb-login` sets it), else from the file named in `ASB_RPC_PASSWORD_FILE`, otherwise asked for without echo. The script allows 3 attempts. This is the RPC password from `gen-rpc-auth`, not the vault password.
 - The password goes to curl on stdin, so it does not show up in `ps`.
 - Exit codes: 0 ok, 2 usage, 3 ASB not reachable or time-out, 4 password refused, 5 unexpected reply, 6 RPC error (e.g. unknown method).
 - `ASB_RPC_URL` overrides the default `http://127.0.0.1:9944`.

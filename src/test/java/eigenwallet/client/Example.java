@@ -11,8 +11,8 @@ import java.time.Duration;
 import java.util.List;
 
 /**
- * Sells 0.5 XMR at 0.0042 BTC/XMR or better through an ASB, then cancels whatever is left after an hour.
- * Run it against a testnet ASB first.
+ * Sells 0.5 XMR at 0.0042 BTC/XMR or better through an ASB run by the eigenwallet orchestrator (Docker), then
+ * cancels whatever is left after an hour. For an ASB run as a systemd service, see the programs in examples/.
  */
 public final class Example {
 
@@ -20,7 +20,8 @@ public final class Example {
     }
 
     public static void main(String[] args) throws Exception {
-        AsbRpcClient rpc = new AsbRpcClient(URI.create("http://127.0.0.1:9944"), System.getenv("ASB_RPC_PASSWORD"));
+        // password from ASB_RPC_PASSWORD_FILE or ASB_RPC_PASSWORD, else asked for (dialog or terminal)
+        AsbRpcClient rpc = RpcPassword.connect(URI.create("http://127.0.0.1:9944"));
         // With the eigenwallet orchestrator, config.toml sits next to docker-compose.yml.
         Path orchestratorDir = Path.of("/opt/eigenwallet");
         AsbConfigFile config = new AsbConfigFile(orchestratorDir.resolve("config.toml"));
@@ -29,11 +30,11 @@ public final class Example {
         OrderStore store = new OrderStore(Path.of("eigenwallet-orders.json"));
 
         try (EigenwalletTradingApi api = new EigenwalletTradingApi(rpc, config, restarter, store)) {
-            System.out.println("XMR balance: " + Units.picoToXmr(rpc.moneroBalancePico()));
+            System.out.println("XMR balance: " + rpc.moneroBalanceXmr().toPlainString());
             System.out.println("Current quote: " + api.getQuote());
 
             api.addListener(order -> System.out.println("Update: " + order));
-            Order order = api.sellXmr(new BigDecimal("0.5"), new BigDecimal("0.0042"));
+            Order order = api.sellXmrExact(new BigDecimal("0.5"), new BigDecimal("0.0042"));
             api.start(Duration.ofSeconds(30));
 
             Thread.sleep(Duration.ofHours(1).toMillis());

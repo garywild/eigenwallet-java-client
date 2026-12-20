@@ -48,6 +48,40 @@ class AsbRpcClientTest {
     }
 
     @Test
+    void unreachableAsbSaysSo() {
+        AsbRpcClient none = new AsbRpcClient(java.net.URI.create("http://127.0.0.1:9"), FakeAsb.PASSWORD);
+        EigenwalletException e = assertThrows(EigenwalletException.class, none::checkConnection);
+        assertEquals(EigenwalletException.Reason.UNREACHABLE, e.getReason());
+        assertTrue(e.isTemporary());
+        assertTrue(e.getMessage().contains("not reachable") && !e.getMessage().contains("null"), e.getMessage());
+    }
+
+    @Test
+    void walletStillSyncingIsNotReady() {
+        asb.quoteError = "Failed to compute quote: Failed to get unlocked Monero balance";
+        asb.quoteErrorsLeft = 1;
+        EigenwalletException e = assertThrows(EigenwalletException.class, rpc::getCurrentQuote);
+        assertEquals(EigenwalletException.Reason.NOT_READY, e.getReason());
+        assertTrue(e.isTemporary());
+    }
+
+    @Test
+    void wrongPasswordHasItsOwnReason() {
+        AsbRpcClient wrong = new AsbRpcClient(asb.uri(), "nope");
+        EigenwalletException e = assertThrows(EigenwalletException.class, wrong::checkConnection);
+        assertEquals(EigenwalletException.Reason.UNAUTHORIZED, e.getReason());
+        assertFalse(e.isTemporary());
+    }
+
+    @Test
+    void balancesInWholeCoins() {
+        asb.xmrBalancePico = 306_536_065_949L;
+        assertEquals(0, new BigDecimal("0.306536065949").compareTo(rpc.moneroBalanceXmr()));
+        assertEquals(0, new BigDecimal("0.00151375").compareTo(rpc.bitcoinBalanceBtc()));
+        assertEquals(1, asb.refreshes); // the Bitcoin wallet is synced first
+    }
+
+    @Test
     void parsesQuote() {
         AsbRpcClient.Quote q = rpc.getCurrentQuote();
         // 0.0040 * 1.02 = 0.00408 BTC
@@ -69,8 +103,9 @@ class AsbRpcClientTest {
 
     @Test
     void rpcErrorsBecomeExceptions() {
-        EigenwalletException e = assertThrows(EigenwalletException.class, rpc::peerId);
+        EigenwalletException e = assertThrows(EigenwalletException.class, rpc::wormholeServices);
         assertEquals(-32601, e.getRpcCode());
+        assertEquals(EigenwalletException.Reason.RPC_ERROR, e.getReason());
     }
 
     @Test

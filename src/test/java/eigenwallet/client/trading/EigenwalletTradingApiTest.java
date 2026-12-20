@@ -19,6 +19,8 @@ import java.time.ZoneOffset;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -224,6 +226,115 @@ class EigenwalletTradingApiTest {
     void spreadIsClampedAtZero() {
         assertNum("0", EigenwalletTradingApi.spreadFor(bd("0.003"), bd("0.004")));
         assertNum("0.05", EigenwalletTradingApi.spreadFor(bd("0.0042"), bd("0.004")));
+    }
+
+    @Test
+    void notReadyMessageIsClearedOnceTheAsbWorksAgain() {
+        Order order = api.sellXmr(bd("1"), bd("0.0042"));
+        asb.quoteError = "Failed to compute quote: Failed to get unlocked Monero balance";
+        asb.quoteErrorsLeft = 1;
+        api.sync();
+        String message = api.getOrder(order.getId()).orElseThrow().getMessage();
+        assertTrue(message != null && message.startsWith(EigenwalletTradingApi.MSG_NOT_READY), "message " + message);
+
+        api.sync();
+        assertNull(api.getOrder(order.getId()).orElseThrow().getMessage());
+    }
+
+    @Test
+    void restartWaitsUntilTheAsbCanQuoteAgain() {
+        api.sellXmr(bd("1"), bd("0.0042"));
+        asb.quoteError = "Failed to compute quote: Wallet is not synchronized";
+        asb.quoteErrorsLeft = 1; // the first quote after the restart fails, like right after a real restart
+        long start = System.nanoTime();
+        api.stopQuoting();
+        assertEquals(0, asb.quoteErrorsLeft, "the API should have retried the quote");
+        assertTrue(System.nanoTime() - start >= 1_000_000_000L, "should have waited for the ASB");
+    }
+
+    @Test
+    void sellXmrExactFollowsTheMarketPrice() {
+        // market 0.0040 is above the limit 0.0030: sell 1 XMR at market, i.e. for about 0.0040 BTC
+        Order order = api.sellXmrExact(bd("1"), bd("0.0030"));
+        assertEquals(1_000_000_000_000L, order.getTargetXmrPico());
+        assertEquals(400_000, order.getTargetBtcSats());
+        assertNum("0", asb.loaded().askSpread());
+
+        asb.addSwap("s1", 200_000, "btc is redeemed", true); // 0.5 XMR at 0.0040
+        asb.referencePrice = bd("0.0050");                  // market rises
+        clock.advance(Duration.ofMinutes(16));
+        api.sync();
+        order = api.getOrder(order.getId()).orElseThrow();
+        // 0.5 XMR left at 0.0050 = 0.0025 BTC, plus 0.002 filled
+        assertEquals(450_000, order.getTargetBtcSats());
+        assertEquals(500_000_000_000L, order.getRemainingXmrPico());
+        assertNum("0.0025", asb.loaded().maxBuyBtc());
+    }
+
+    @Test
+    void sellXmrExactStopsWhenTheXmrIsSold() {
+        Order order = api.sellXmrExact(bd("1"), bd("0.0030"));
+        asb.addSwap("s1", 400_000, "btc is redeemed", true);
+        api.sync();
+        order = api.getOrder(order.getId()).orElseThrow();
+        assertEquals(OrderStatus.FILLED, order.getStatus());
+        assertNum("0", asb.loaded().maxBuyBtc());
+    }
+
+    @Test
+    void netProceedsSubtractTheRedeemFee() {
+        Order order = api.sellXmr(bd("1"), bd("0.0042"));
+        asb.addSwap("s1", 420_000, "btc is redeemed", true); // fake redeem fee: 500 sat
+        api.sync();
+        order = api.getOrder(order.getId()).orElseThrow();
+        assertEquals(500, order.getFilledFeeSats());
+        assertNum("0.004195", order.getFilledNetBtc());
+        assertTrue(order.getNetAveragePrice().compareTo(order.getAveragePrice()) < 0);
+        assertTrue(order.toString().contains("net 0.00419500 BTC"), order.toString());
+    }
+
+    @Test
+    void amountsArePrintedWithoutExponent() {
+        Order order = api.sellXmr(bd("1"), bd("0.0042"));
+        String text = order.toString();
+        assertTrue(text.contains("filled=0.00000000 BTC / 0.000000000000 XMR"), text);
+        assertFalse(text.contains("E-"), text);
+    }
+
+    @Test
+    void restartWaitsWhileASwapIsBeforeTheBtcLock() {
+        try (EigenwalletTradingApi slow = new EigenwalletTradingApi(new AsbRpcClient(asb.uri(), FakeAsb.PASSWORD),
+                config, asb::restart, new OrderStore(dir.resolve("orders2.json")),
+                TradingOptions.defaults().withRestartWaitTimeout(Duration.ofSeconds(5))
+                        .withMaxRestartDeferral(Duration.ofSeconds(2)), clock)) {
+            asb.addSwap("s1", 100_000, "started", false);
+            new Thread(() -> {
+                try {
+                    Thread.sleep(700);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                asb.setSwapState("s1", "btc is locked", false);
+            }).start();
+            long start = System.nanoTime();
+            slow.stopQuoting();
+            long waitedMs = (System.nanoTime() - start) / 1_000_000;
+            assertTrue(waitedMs >= 600, "restart should wait for the BTC lock, waited " + waitedMs + " ms");
+            assertTrue(waitedMs < 2_000, "should restart once the BTC is locked, waited " + waitedMs + " ms");
+            assertEquals(1, asb.restarts);
+        }
+    }
+
+    @Test
+    void restartWaitIsCapped() {
+        try (EigenwalletTradingApi slow = new EigenwalletTradingApi(new AsbRpcClient(asb.uri(), FakeAsb.PASSWORD),
+                config, asb::restart, new OrderStore(dir.resolve("orders2.json")),
+                TradingOptions.defaults().withRestartWaitTimeout(Duration.ofSeconds(5))
+                        .withMaxRestartDeferral(Duration.ofMillis(300)), clock)) {
+            asb.addSwap("s1", 100_000, "bitcoin lock transaction in mempool", false);
+            slow.stopQuoting();
+            assertEquals(1, asb.restarts);
+        }
     }
 
     static final class MutableClock extends Clock {

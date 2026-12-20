@@ -1,0 +1,9 @@
+[Unit]
+Description=Copy the encrypted eigenwallet vault to the backup folder
+# BACKUP_DIR comes from ~/.config/eigenwallet/backup.env (see vault-backup.sh)
+
+[Service]
+Type=oneshot
+ExecStart=%h/bin/vault-backup.sh
+Nice=10
+IOSchedulingClass=idle

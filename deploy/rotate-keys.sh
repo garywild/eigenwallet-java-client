@@ -103,8 +103,10 @@ if [ -z "${ASB_RPC_PASSWORD:-}" ]; then
   echo
 fi
 rpc() {
-  curl -fsS -H "Authorization: Bearer $ASB_RPC_PASSWORD" -H 'Content-Type: application/json' \
-    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":[]}" "$ASB_RPC" \
+  # password via curl's stdin config, so it does not show up in 'ps'
+  printf 'header = "Authorization: Bearer %s"\n' "$ASB_RPC_PASSWORD" |
+    curl -fsS -K - -H 'Content-Type: application/json' \
+      -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":[]}" "$ASB_RPC" \
     | jq -e '.result' 2>/dev/null || die "ASB RPC call $1 failed (is the ASB running on $ASB_RPC, is the password right?)"
 }
 
