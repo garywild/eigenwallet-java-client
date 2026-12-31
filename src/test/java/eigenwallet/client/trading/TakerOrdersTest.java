@@ -200,7 +200,7 @@ class TakerOrdersTest {
         order.setPendingBtcSats(400_000);
         store.save(order);
         try (EigenwalletTradingApi restarted = EigenwalletTradingApi.takerOnly(
-                new TakerCli(script, true, null, List.of()), XMR_ADDRESS, store)) {
+                new TakerCli(script, true, dir.resolve("data"), List.of()), XMR_ADDRESS, store)) {
             restarted.sync();
 
             Order synced = restarted.getOrder(order.getId()).orElseThrow();
@@ -212,7 +212,7 @@ class TakerOrdersTest {
 
     @Test
     void listSellersReturnsTheLastQuotesCheapestFirst() throws Exception {
-        TakerCli taker = new TakerCli(script, false, null, List.of());
+        TakerCli taker = new TakerCli(script, false, dir.resolve("data"), List.of());
         List<TakerCli.MakerQuote> makers = taker.listSellers(java.time.Duration.ofSeconds(30),
                 List.of("/dns4/rendezvous.example/tcp/8888/p2p/12D3KooWrv"));
 
