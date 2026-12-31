@@ -165,6 +165,9 @@ Options (swap size defaults, buffer, tolerance, restart interval) are set with `
 
 ## Changes
 
+**0.2.1**
+- `TakerCli` stops with "Is the vault locked? Run eigenwallet-unlock" when its data dir is a link into a locked vault, instead of the CLI's "Error reading the log directory/files … File exists (os error 17)". Also without `withVault(...)`.
+
 **0.2.0**
 - `sellXmrExact`: sell an exact XMR amount at the market price, never below the limit.
 - Net proceeds after the redeem fee on orders; amounts printed without exponent (`0.00000000`, not `0E-8`).

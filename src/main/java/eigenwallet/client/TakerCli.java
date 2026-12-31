@@ -81,9 +81,30 @@ public class TakerCli {
     }
 
     private void checkVault() {
+        Path dir = effectiveDataDir();
         VaultGuard v = vault;
         if (v != null) {
-            v.check(effectiveDataDir());
+            v.check(dir);
+        }
+        checkNotDanglingLink(dir);
+    }
+
+    /**
+     * Without this the CLI fails with "Error reading the log directory/files" and "File exists (os error 17)" when
+     * its data dir is a link into a locked vault. Also makes sure it never starts with fresh keys outside the vault.
+     */
+    static void checkNotDanglingLink(Path dir) {
+        for (Path p = dir.toAbsolutePath(); p != null; p = p.getParent()) {
+            if (java.nio.file.Files.isSymbolicLink(p) && !java.nio.file.Files.exists(p)) {
+                String target;
+                try {
+                    target = java.nio.file.Files.readSymbolicLink(p).toString();
+                } catch (java.io.IOException e) {
+                    target = "?";
+                }
+                throw new EigenwalletException("Swap CLI data dir " + dir + " is unreachable: " + p + " links to "
+                        + target + ", which does not exist. Is the vault locked? Run eigenwallet-unlock.");
+            }
         }
     }
 
