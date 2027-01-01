@@ -190,7 +190,8 @@ public final class FixedPriceFeed implements AutoCloseable {
                 + "td{padding:4px 12px 4px 0}</style></head><body><h1>Vaste prijs voor de ASB</h1><table>"
                 + "<tr><td>Prijs</td><td><b>" + (p == null ? "-" : p.toPlainString()) + " BTC per XMR</b></td></tr>"
                 + "<tr><td>Status</td><td>" + state + "</td></tr>"
-                + "<tr><td>Laatste vraag van de ASB</td><td>" + (last == null ? "nog niet" : last) + "</td></tr>"
+                + "<tr><td>Laatste vraag van de ASB</td><td>" + (last == null ? "nog niet" : java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+                        .withZone(java.time.ZoneId.systemDefault()).format(last)) + "</td></tr>"
                 + "<tr><td>Vragen sinds start</td><td>" + requests.get() + "</td></tr>"
                 + "<tr><td>Koersadres</td><td>" + url() + "</td></tr></table></body></html>";
         send(ex, "text/html; charset=utf-8", html);
