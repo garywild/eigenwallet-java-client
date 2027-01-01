@@ -84,6 +84,20 @@ jq -r --arg me "$MY_PEER_ID" '
 total="$(jq '.sellers | length' <<<"$last")"
 if [ -n "$MY_PEER_ID" ] && ! jq -e --arg me "$MY_PEER_ID" '.sellers | any(.peer_id == $me)' <<<"$last" >/dev/null; then
   echo
-  echo "! Je eigen ASB ($MY_PEER_ID) staat er niet tussen ($total makers gevonden)."
-  echo "  Controleer: asb-rpc registration_status   en   asb-rpc onion_service_status"
+  echo "Je eigen ASB ($MY_PEER_ID) staat er niet tussen ($total makers gevonden)."
+  echo "Dat zegt weinig: deze zoekactie draait op dezelfde computer als je ASB, en die verbinding via Tor"
+  echo "naar je eigen onion-dienst lukt vaak niet. Wat kopers zien:"
+  rpc="$(command -v asb-rpc || echo "$HOME/bin/asb-rpc")"
+  onion="$("$rpc" onion_service_status 2>/dev/null | jq -r '"\(.state), bereikbaar: \(.reachable)"' 2>/dev/null || true)"
+  quotes="$(journalctl --user -u asb --since "-10 min" -o cat 2>/dev/null | grep -c "Computed quote" || true)"
+  echo "  Tor onion-dienst:                   ${onion:-onbekend (ASB niet bereikbaar?)}"
+  echo "  Prijsverzoeken laatste 10 minuten:  ${quotes:-0}"
+  if [[ "$onion" == *"bereikbaar: true"* ]] && [ "${quotes:-0}" -ge 5 ]; then
+    echo "✓ Kopers bereiken je ASB: hij is voor hen zichtbaar."
+  elif [[ "$onion" == *"bereikbaar: false"* ]]; then
+    echo "✗ Je onion-dienst is onbereikbaar: niemand kan je ASB vinden. Probeer: tor-refresh"
+  else
+    echo "! Weinig of geen prijsverzoeken van buiten. Kijk over 10 minuten opnieuw, of probeer: tor-refresh"
+  fi
+  echo "  (Prijsverzoeken zijn ook die van je eigen Java-programma's of asb-rpc, als die in die tijd draaiden.)"
 fi
