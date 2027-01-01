@@ -118,6 +118,19 @@ System.out.print(health.report());
 
 It reports: reachable, peer id, quote, balances, rendezvous registrations, the Tor onion service, addresses, connections, running swaps, and whether a newer eigenwallet release exists. `problems()` lists what needs attention (for example "not registered at any rendezvous point", or an onion service that is down while the ASB has only an onion address); `notes()` lists what is fine but worth knowing.
 
+### Watchdog
+
+A running ASB can get stuck: it stays up, but stops answering quote requests (for example when a public Monero node or Electrum server stops answering). Takers then see no offer. `AsbWatchdog` notices and restarts it:
+
+```java
+AsbRestarter restarter = AsbRestarter.command(List.of("systemctl", "--user", "restart", "asb"));
+try (AsbWatchdog watchdog = new AsbWatchdog(rpc, restarter).start()) {   // checks every 2 minutes
+    ...
+}
+```
+
+It only restarts after three quote requests in a row timed out, never while a swap is running, and at most once per 15 minutes. "Wallet is not synchronized" (catching up after a start), a wrong password or an ASB that is not running are left alone. It only works while your program runs.
+
 ### Errors
 
 Everything throws `EigenwalletException`. `getReason()` tells what kind:
@@ -164,6 +177,9 @@ Options (swap size defaults, buffer, tolerance, restart interval) are set with `
 `TakerCli.startBuyXmr(...)` returns a `BuyXmrProcess` that reports stage, deposit address, chosen maker, locked amount and final state. `history`/`historyEntries`, `resume`, `cancelAndRefund`, `balance` and `withdrawBtc` are there too. Don't use the CLI while the GUI has the same data directory open.
 
 ## Changes
+
+**0.3.0**
+- `AsbWatchdog`: restarts the ASB when it keeps running but stops answering quote requests (three timeouts in a row, no swap running, at most once per 15 minutes). It leaves a syncing, stopped or locked ASB alone.
 
 **0.2.2**
 - Placing a sell order right after the ASB (re)started waits until the ASB can quote (at most `restartWaitTimeout`, 5 min) instead of failing the order.

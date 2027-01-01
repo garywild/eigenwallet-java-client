@@ -34,6 +34,8 @@ public final class FakeAsb implements AutoCloseable {
     public volatile long xmrBalancePico = 50 * Units.PICO_PER_XMR;
     public final List<ObjectNode> swaps = new ArrayList<>();
     public volatile int restarts;
+    /** When > 0, get_current_quote answers only after this many milliseconds (a hanging ASB). */
+    public volatile long quoteDelayMillis;
     /** When set, get_current_quote answers with this JSON-RPC error message ({@link #quoteErrorsLeft} times). */
     public volatile String quoteError;
     public volatile int quoteErrorsLeft;
@@ -60,6 +62,13 @@ public final class FakeAsb implements AutoCloseable {
                 response = new byte[0];
             } else {
                 JsonNode request = MAPPER.readTree(exchange.getRequestBody());
+                if (quoteDelayMillis > 0 && "get_current_quote".equals(request.path("method").asText())) {
+                    try {
+                        Thread.sleep(quoteDelayMillis); // outside the lock: other calls keep working
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
                 response = handle(request).toString().getBytes(StandardCharsets.UTF_8);
             }
             exchange.getResponseHeaders().add("Content-Type", "application/json");
@@ -71,6 +80,7 @@ public final class FakeAsb implements AutoCloseable {
             }
             exchange.close();
         });
+        server.setExecutor(java.util.concurrent.Executors.newCachedThreadPool(r -> { Thread t = new Thread(r); t.setDaemon(true); return t; }));
         server.start();
     }
 
