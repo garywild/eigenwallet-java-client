@@ -89,17 +89,24 @@ if [ -n "$MY_PEER_ID" ] && ! jq -e --arg me "$MY_PEER_ID" '.sellers | any(.peer_
   echo "naar je eigen onion-dienst lukt vaak niet. Wat kopers zien:"
   rpc="$(command -v asb-rpc || echo "$HOME/bin/asb-rpc")"
   onion="$("$rpc" onion_service_status 2>/dev/null | jq -r '"\(.state), bereikbaar: \(.reachable)"' 2>/dev/null || true)"
-  quotes="$(journalctl --user -u asb --since "-10 min" -o cat 2>/dev/null | grep -c "Computed quote" || true)"
+  takers=0
+  for _ in 1 2 3 4 5 6; do            # een koper is maar kort verbonden: een halve minuut meten
+    all="$("$rpc" active_connections 2>/dev/null | jq -r '.connections // 0' 2>/dev/null || echo 0)"
+    rv="$("$rpc" registration_status 2>/dev/null | jq -r '[.registrations[]? | select(.connection == "Connected")
+          | (.address // "" | sub(".*/p2p/"; ""))] | unique | length' 2>/dev/null || echo 0)"
+    n=$(( ${all:-0} - ${rv:-0} )); [ "$n" -lt 0 ] && n=0
+    [ "$n" -gt "$takers" ] && takers=$n
+    sleep 5
+  done
   echo "  Tor onion-dienst:                   ${onion:-onbekend (ASB niet bereikbaar?)}"
-  echo "  Prijsverzoeken laatste 10 minuten:  ${quotes:-0}"
-  if [[ "$onion" == *"bereikbaar: true"* ]] && [ "${quotes:-0}" -ge 5 ]; then
+  echo "  Kopers verbonden (over 30 s):       $takers"
+  if [ "$takers" -gt 0 ]; then
     echo "✓ Kopers bereiken je ASB: hij is voor hen zichtbaar."
   elif [[ "$onion" == Bootstrapping* ]]; then
     echo "… De onion-dienst start nog op (na een herstart van de ASB). Kijk over 5-10 minuten opnieuw."
   elif [[ "$onion" == *"bereikbaar: false"* ]]; then
-    echo "✗ Je onion-dienst is onbereikbaar: niemand kan je ASB vinden. Probeer: tor-refresh"
+    echo "✗ Tor meldt onbereikbaar en er was geen koper verbonden. Kijk over 10 minuten opnieuw, of probeer: tor-refresh"
   else
-    echo "! Weinig of geen prijsverzoeken van buiten. Kijk over 10 minuten opnieuw, of probeer: tor-refresh"
+    echo "! Geen koper verbonden in deze halve minuut. Dat kan toeval zijn; kijk later opnieuw."
   fi
-  echo "  (Prijsverzoeken zijn ook die van je eigen Java-programma's of asb-rpc, als die in die tijd draaiden.)"
 fi

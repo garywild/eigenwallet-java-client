@@ -181,6 +181,7 @@ Options (swap size defaults, buffer, tolerance, restart interval) are set with `
 **0.4.0**
 - `FixedPriceFeed`: sell at one fixed price. The ASB takes its rate from your program (127.0.0.1:9955, served as its HTX feed) instead of the market; `configure(config.toml)` sets that up once. `EigenwalletTradingApi.withFixedPrice(feed)`: a sell order then quotes exactly its limit price with `ask_spread` 0, never reprices, and cancelling or filling pauses the feed instead of restarting the ASB. Paused or stopped means no price, so the ASB sells nothing; it never falls back to the market price.
 - `deploy/fixed-price` (the Python version) is gone.
+- Reachability by takers actually connecting: `AsbRpcClient.takerConnections()` (connections minus rendezvous points). `AsbWatchdog` counts the ASB as unreachable only when Tor says so *and* no taker connected in the last 15 minutes, so a flapping Tor status no longer warns or restarts needlessly. `offers-page` and `market-offers` show takers connected instead of `Computed quote` counts, which included your own programs' requests.
 
 **0.3.1**
 - `AsbWatchdog` also restarts the ASB when it can only be reached over Tor and its onion service has been unreachable for 30 minutes (no swap running, at most once an hour). `withOnionCheck(...)` changes or turns off this check.

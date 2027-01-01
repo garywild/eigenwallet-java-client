@@ -44,7 +44,7 @@ public final class FakeAsb implements AutoCloseable {
     public volatile boolean registered = true;
     public volatile boolean onionReachable = true;
     public volatile String onionProblem;
-    public volatile int connections = 16;
+    public volatile int connections = 2;      // the two rendezvous points; more = takers
     /** Also announce a plain (clearnet) address next to the onion one. */
     public volatile boolean clearnetAddress;
     public volatile String lastAuthHeader;

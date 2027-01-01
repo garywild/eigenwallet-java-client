@@ -138,6 +138,21 @@ class AsbWatchdogTest {
     }
 
     @Test
+    void takersConnectingCountAsReachableWhateverTorSays() {
+        asb.onionReachable = false;
+        asb.connections = 3;                       // 2 rendezvous points + 1 taker
+        assertEquals(AsbWatchdog.Result.OK, watchdog.check());
+        asb.connections = 2;                       // the taker is gone again
+        clock.advance(Duration.ofMinutes(10));
+        assertEquals(AsbWatchdog.Result.OK, watchdog.check());   // seen 10 min ago: still proof
+        clock.advance(Duration.ofMinutes(10));
+        assertEquals(AsbWatchdog.Result.ONION_UNREACHABLE, watchdog.check());
+        clock.advance(Duration.ofMinutes(31));
+        assertEquals(AsbWatchdog.Result.RESTARTED_ONION, watchdog.check());
+        assertEquals(1, asb.restarts);
+    }
+
+    @Test
     void reachableAgainResetsTheOnionTimer() {
         asb.onionReachable = false;
         watchdog.check();

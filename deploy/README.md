@@ -173,28 +173,15 @@ Your ASB is registered at the rendezvous points, but `market-offers` (or the eig
 
 ```bash
 asb-rpc onion_service_status | jq '{state, reachable}'
+asb-rpc active_connections          # minus the connected rendezvous points (asb-rpc registration_status) = takers
 ```
 
-| State | Meaning |
-|---|---|
-| `Running`, reachable `true` | Fine. |
-| `DegradedReachable`, reachable `true` | The onion descriptor was published on *some* Tor directory servers. Some takers find you, others do not. |
-| `DegradedUnreachable`, reachable `false` | The descriptor could not be published anywhere (`DescriptorUpload … Timeout`). With only an onion address, **nobody** can reach your ASB. |
-
-Fixes, in this order:
-
-1. **`tor-refresh`**: checks that no swap runs, stops the ASB, moves only `tor/cache` aside (the keys of your onion address in `tor/state` stay, so the address does not change), starts the ASB and shows the onion status every 30 seconds for up to 15 minutes. Messages are in Dutch.
-2. **Let it be fixed automatically**: `AsbWatchdog` (in the Java programs) restarts the ASB when the onion service has been unreachable for 30 minutes and no swap runs, at most once an hour.
-3. **A second route that does not show your home IP**: a VPN with port forwarding, or a small VPS that forwards TCP 9939 to your machine over WireGuard. Announce that address in `config.toml` under `[network]` with `external_addresses = ["/dns4/<name>/tcp/9939"]`. (Forwarding port 9939 in your own router also works, but then your home IP is public as a maker's address.)
-
-**What the outside world sees:** your own `market-offers` runs on the same machine as the ASB, and reaching your own onion service from there often fails, so it may not list you even when takers do. Better signs:
-
-```bash
-asb-rpc onion_service_status | jq '{state, reachable}'
-journalctl --user -u asb --since "-10 min" -o cat | grep -c "Computed quote"
-```
-
-The ASB only computes a quote when someone asks for one (and keeps it for about 30 seconds), so regular `Computed quote` lines while none of your own programs run mean takers reach you: roughly 15 or more in 10 minutes. `bid-quote` lines in the log are *failed* quote requests only; successful ones are not logged. `market-offers` prints this check itself when it does not find your ASB. To be completely sure, open the eigenwallet app on a phone over mobile data.
+Takers connected is the best sign: every peer besides the rendezvous points is a taker asking for a quote or
+swapping. A taker stays connected only briefly, so measure for a while (`market-offers` and `offers-page` take the
+highest count over 30 seconds). Tor's own `DegradedUnreachable` flaps on slow connections even while takers get
+through; `AsbWatchdog` therefore only counts the ASB as unreachable when Tor says so and no taker connected in
+the last 15 minutes. `Computed quote` lines are not a good sign: your own programs (the watchdog, offers-page) ask
+for quotes too. To be completely sure, open the eigenwallet app on a phone over mobile data.
 
 Other things worth knowing:
 - `Failed to make quote … Wallet is not synchronized` right after a start: the Monero wallet is catching up. Wait.

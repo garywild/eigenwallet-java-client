@@ -20,7 +20,8 @@ import java.util.concurrent.TimeUnit;
  *   <li>no swap is running (a restart mid-swap is survivable but not needed), and</li>
  *   <li>the last restart by this watchdog is at least {@code minTimeBetweenRestarts} ago.</li>
  * </ul>
- * <p>It also watches the Tor onion service. When the ASB can only be reached over Tor (it announces no other address)
+ * <p>It also watches the Tor onion service; takers connected in the last 15 minutes count as reachable, whatever Tor
+ * reports (its status flaps on slow connections). When the ASB can only be reached over Tor (it announces no other address)
  * and its onion service has been unreachable for {@code onionUnreachableFor} (default 30 minutes; the descriptor
  * upload keeps failing, so no taker can find it), it restarts the ASB too, with the same two conditions and at most
  * once per {@code minTimeBetweenOnionRestarts} (default 1 hour). A restart makes Tor build fresh circuits, which
@@ -81,6 +82,10 @@ public final class AsbWatchdog implements AutoCloseable {
     private Instant lastRestart = Instant.EPOCH;
     private Instant lastOnionRestart = Instant.EPOCH;
     private Instant onionUnreachableSince;
+    private Instant lastTakerSeen;
+    private boolean toldTakersDespiteTor;
+    /** Takers seen this recently count as proof of reachability, whatever Tor reports. */
+    private Duration takerEvidence = Duration.ofMinutes(15);
     private int restarts;
     private ScheduledExecutorService scheduler;
 
@@ -188,19 +193,36 @@ public final class AsbWatchdog implements AutoCloseable {
         } catch (EigenwalletException e) {
             return Result.OK; // cannot tell; the quote works, so leave it
         }
+        Instant now = clock.instant();
+        try {
+            if (rpc.takerConnections() > 0) {
+                lastTakerSeen = now;
+            }
+        } catch (EigenwalletException e) {
+            // cannot tell; go by Tor alone
+        }
+        boolean takersSeen = lastTakerSeen != null && Duration.between(lastTakerSeen, now).compareTo(takerEvidence) <= 0;
         boolean onlyOnion = !addresses.isEmpty() && addresses.stream().allMatch(a -> a.contains("/onion3/"));
-        if (onion.reachable() || !onlyOnion) {
+        if (onion.reachable() || !onlyOnion || takersSeen) {
             if (onionUnreachableSince != null) {
-                LOG.log(System.Logger.Level.INFO, "Tor onion service reachable again (" + onion.state() + ")");
+                LOG.log(System.Logger.Level.INFO, "ASB reachable again (Tor: " + onion.state()
+                        + (takersSeen ? ", takers connected" : "") + ")");
+            }
+            if (!onion.reachable() && onlyOnion && !toldTakersDespiteTor) {
+                LOG.log(System.Logger.Level.INFO, "Tor reports " + onion.state() + ", but takers connected in the last "
+                        + takerEvidence.toMinutes() + " min, so takers do reach the ASB");
+                toldTakersDespiteTor = true;
+            } else if (onion.reachable()) {
+                toldTakersDespiteTor = false;
             }
             onionUnreachableSince = null;
             return Result.OK;
         }
-        Instant now = clock.instant();
         if (onionUnreachableSince == null) {
             onionUnreachableSince = now;
-            LOG.log(System.Logger.Level.WARNING, "Tor onion service unreachable (" + onion.state()
-                    + "): no taker can reach the ASB. Restarting it if this lasts " + onionUnreachableFor);
+            LOG.log(System.Logger.Level.WARNING, "Tor onion service unreachable (" + onion.state() + ") and no taker "
+                    + "connected in the last " + takerEvidence.toMinutes() + " min. Restarting the ASB if this lasts "
+                    + onionUnreachableFor);
         }
         if (Duration.between(onionUnreachableSince, now).compareTo(onionUnreachableFor) < 0) {
             return Result.ONION_UNREACHABLE;

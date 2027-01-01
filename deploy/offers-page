@@ -74,13 +74,23 @@ if [ -x "$RPC" ] && { [ -n "${ASB_RPC_PASSWORD:-}" ] || [ -n "${ASB_RPC_PASSWORD
   peer="$("$RPC" peer_id 2>/dev/null | jq -r '.peer_id // empty' 2>/dev/null || true)"
   quote="$("$RPC" get_current_quote 2>/dev/null || true)"
   onion="$("$RPC" onion_service_status 2>/dev/null || true)"
-  requests="$(journalctl --user -u asb --since "-10 min" -o cat 2>/dev/null | grep -c "Computed quote" || true)"
+  # kopers die nu verbonden zijn: alle verbindingen min de rendezvous-punten. Een koper is maar kort verbonden,
+  # dus een halve minuut lang meten en het hoogste aantal nemen.
+  takers=0
+  for _ in 1 2 3 4 5 6; do
+    all="$("$RPC" active_connections 2>/dev/null | jq -r '.connections // 0' 2>/dev/null || echo 0)"
+    rv="$("$RPC" registration_status 2>/dev/null | jq -r '[.registrations[]? | select(.connection == "Connected")
+          | (.address // "" | sub(".*/p2p/"; ""))] | unique | length' 2>/dev/null || echo 0)"
+    n=$(( ${all:-0} - ${rv:-0} )); [ "$n" -lt 0 ] && n=0
+    [ "$n" -gt "$takers" ] && takers=$n
+    sleep 5
+  done
   if [ -n "$peer" ]; then
     me="$(jq -n --arg peer "$peer" --argjson quote "${quote:-null}" --argjson onion "${onion:-null}" \
-      --argjson requests "${requests:-0}" \
+      --argjson takers "${takers:-0}" \
       '{peer_id: $peer, price_sat: ($quote.price // null), min_quantity_sat: ($quote.min_quantity // 0),
         max_quantity_sat: ($quote.max_quantity // 0), onion_state: ($onion.state // "onbekend"),
-        reachable: ($onion.reachable // false), quote_requests_10min: $requests}' 2>/dev/null || echo null)"
+        reachable: ($onion.reachable // false), takers: $takers}' 2>/dev/null || echo null)"
   fi
 fi
 
@@ -119,9 +129,9 @@ jq -r '
          (if ($me.max_quantity_sat // 0) == 0 then "biedt niets aan" else "plek \($myrank + 1) van \($live | length)" end) +
        "</span></div>",
        "<div class=\"box\">Bereikbaar voor kopers<br><span class=\"big " +
-         (if $me.reachable and $me.quote_requests_10min >= 5 then "ok\">ja" elif $me.onion_state == "Bootstrapping" then "\">start op"
+         (if ($me.takers // 0) > 0 then "ok\">ja" elif $me.onion_state == "Bootstrapping" then "\">start op"
           elif $me.reachable then "\">waarschijnlijk" else "bad\">nee" end) +
-       "</span><br>Tor: \($me.onion_state | @html), \($me.quote_requests_10min) prijsverzoeken in 10 min</div>"
+       "</span><br>Tor: \($me.onion_state | @html), \($me.takers // 0) kopers verbonden (gemeten over 30 s)</div>"
      end),
     "<table><tr><th>#</th><th>Prijs BTC/XMR</th><th>Min BTC</th><th>Max BTC</th><th class=\"p\">Peer-ID</th></tr>",
     (.sellers | to_entries[] | .key as $i | .value

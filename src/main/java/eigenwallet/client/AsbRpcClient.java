@@ -200,6 +200,20 @@ public class AsbRpcClient {
         return call("active_connections", null).path("connections").asInt();
     }
 
+    /**
+     * Connected peers other than the rendezvous points: in practice takers (asking for a quote or swapping).
+     * A taker is only connected for a short while, so 0 at one moment says little; seen now and then means takers
+     * do reach the ASB, whatever the Tor onion status says.
+     */
+    public int takerConnections() {
+        int all = activeConnections();
+        long rendezvous = registrationStatus().stream()
+                .filter(r -> "Connected".equalsIgnoreCase(r.connection()))
+                .map(r -> r.address() == null ? "" : r.address().replaceAll(".*/p2p/", ""))
+                .distinct().count();
+        return (int) Math.max(0, all - rendezvous);
+    }
+
     /** All swaps, oldest first. */
     public List<Swap> getSwaps() {
         return getSwaps(null, null);
