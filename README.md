@@ -178,6 +178,10 @@ Options (swap size defaults, buffer, tolerance, restart interval) are set with `
 
 ## Changes
 
+**0.4.0**
+- `FixedPriceFeed`: sell at one fixed price. The ASB takes its rate from your program (127.0.0.1:9955, served as its HTX feed) instead of the market; `configure(config.toml)` sets that up once. `EigenwalletTradingApi.withFixedPrice(feed)`: a sell order then quotes exactly its limit price with `ask_spread` 0, never reprices, and cancelling or filling pauses the feed instead of restarting the ASB. Paused or stopped means no price, so the ASB sells nothing; it never falls back to the market price.
+- `deploy/fixed-price` (the Python version) is gone.
+
 **0.3.1**
 - `AsbWatchdog` also restarts the ASB when it can only be reached over Tor and its onion service has been unreachable for 30 minutes (no swap running, at most once an hour). `withOnionCheck(...)` changes or turns off this check.
 - `deploy/tor-refresh` and a troubleshooting section in `deploy/README.md` for an ASB that takers cannot find.

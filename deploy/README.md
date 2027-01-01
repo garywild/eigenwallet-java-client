@@ -200,32 +200,19 @@ Other things worth knowing:
 - `Failed to make quote … Wallet is not synchronized` right after a start: the Monero wallet is catching up. Wait.
 - `Computed quote` lines stop while the ASB keeps running: it hangs (often a public node or server that stopped answering). `AsbWatchdog` restarts it after three missed quotes; by hand: `systemctl --user restart asb`.
 
-## Vaste prijs (fixed-price)
+## Vaste prijs
 
-Standaard rekent de ASB met de marktprijs plus `ask_spread`. Wil je voor precies één prijs verkopen, laat de
-ASB dan zijn koers uit `fixed-price` halen: een kleine server op 127.0.0.1:9955 die zich voordoet als de
-HTX-bron en het getal uit `~/eigenwallet-mainnet/fixed-price.txt` teruggeeft.
+De ASB heeft geen instelling voor een vaste prijs: hij haalt een koers op en telt `ask_spread` erbij. Met
+`eigenwallet.client.FixedPriceFeed` geeft je eigen Java-programma de ASB die koers (op 127.0.0.1:9955, in de vorm
+van de HTX-bron), en `EigenwalletTradingApi.withFixedPrice(feed)` laat een verkooporder precies voor zijn
+limietprijs verkopen. `feed.configure(config.toml)` zet de ASB daar eenmalig voor goed (kopie van de oude config:
+`config.toml.before-fixed-price`).
 
-```bash
-cp deploy/fixed-price ~/bin/ && chmod +x ~/bin/fixed-price
-cp deploy/fixed-price.service ~/.config/systemd/user/
-echo 0.00814 > ~/eigenwallet-mainnet/fixed-price.txt
-systemctl --user daemon-reload && systemctl --user enable --now fixed-price
-```
+- Stopt het programma, of is de feed gepauzeerd, dan heeft de ASB na 2 minuten geen prijs en verkoopt hij niets.
+  Nooit tegen de marktprijs.
+- Annuleren of een gevulde order pauzeert de feed in plaats van de ASB te herstarten; een nieuwe order met
+  dezelfde swapgrootte herstart de ASB ook niet.
+- Maar één programma kan de poort hebben, dus nooit twee programma's die tegelijk een prijs geven.
+- Status in de browser: http://127.0.0.1:9955/
 
-In `config.toml` onder `[maker]`:
-
-```toml
-ask_spread = 0
-price_ticker_source_kraken_enabled = false
-price_ticker_source_bitfinex_enabled = false
-price_ticker_source_hyperliquid_enabled = false
-price_ticker_source_htx_enabled = true
-price_ticker_rest_url_htx = "http://127.0.0.1:9955/market/detail/merged"
-```
-
-Dan `systemctl --user restart asb`. Een andere prijs: zet een ander getal in het bestand; de ASB neemt hem
-binnen ongeveer 40 seconden over, zonder herstart. Let op: de ASB volgt de markt dan niet meer. Stijgt de markt
-ver boven je prijs, dan verkoop je goedkoop. Is het bestand leeg of ongeldig, of draait fixed-price niet, dan
-heeft de ASB na 10 minuten geen prijs en verkoopt hij niets. Terug naar de marktprijs: zet de bronnen weer op
-`true`, haal de `price_ticker_rest_url_htx`-regel weg en herstart de ASB.
+Terug naar de marktprijs: zet `config.toml.before-fixed-price` terug en herstart de ASB.

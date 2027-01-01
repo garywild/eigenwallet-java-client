@@ -5,6 +5,7 @@ import eigenwallet.client.AsbRestarter;
 import eigenwallet.client.AsbRpcClient;
 import eigenwallet.client.BuyXmrProcess;
 import eigenwallet.client.EigenwalletException;
+import eigenwallet.client.FixedPriceFeed;
 import eigenwallet.client.TakerCli;
 import eigenwallet.client.Units;
 import eigenwallet.client.VaultGuard;
@@ -90,6 +91,7 @@ public class EigenwalletTradingApi implements AutoCloseable {
     private VaultGuard vault;
     private List<java.nio.file.Path> vaultKeyDirs = List.of();
     private final Map<UUID, BuyXmrProcess> takerProcesses = new ConcurrentHashMap<>();
+    private FixedPriceFeed fixedPrice;
 
     public EigenwalletTradingApi(AsbRpcClient rpc, AsbConfigFile config, AsbRestarter restarter, OrderStore store) {
         this(rpc, config, restarter, store, TradingOptions.defaults(), Clock.systemUTC());
@@ -139,6 +141,17 @@ public class EigenwalletTradingApi implements AutoCloseable {
         if (taker != null) {
             taker.withVault(vault);
         }
+        return this;
+    }
+
+    /**
+     * Sell at one fixed price: the ASB takes its rate from {@code feed} (see {@link FixedPriceFeed#configure}).
+     * A sell order then sets the feed to its limit price with {@code ask_spread} 0, so takers pay exactly the
+     * limit; no repricing restarts. Stopping to quote (cancel, filled) pauses the feed instead of restarting the
+     * ASB, and placing the next order with the same swap sizes needs no restart either.
+     */
+    public synchronized EigenwalletTradingApi withFixedPrice(FixedPriceFeed feed) {
+        this.fixedPrice = Objects.requireNonNull(feed);
         return this;
     }
 
@@ -199,6 +212,9 @@ public class EigenwalletTradingApi implements AutoCloseable {
 
     /** The price a taker will pay once the order is live: the market, or the limit plus buffer if that is higher. */
     private BigDecimal expectedPrice(BigDecimal limitPrice) {
+        if (fixedPrice != null) {
+            return limitPrice;
+        }
         BigDecimal floor = limitPrice.multiply(BigDecimal.ONE.add(options.spreadBuffer()), MC);
         try {
             AsbRpcClient.Quote quote = rpc.getCurrentQuote();
@@ -506,6 +522,10 @@ public class EigenwalletTradingApi implements AutoCloseable {
     /** Stops the ASB quoting without any order (max swap size 0), for example when you are not trading. */
     public synchronized void stopQuoting() {
         requireMaker();
+        if (fixedPrice != null) {
+            fixedPrice.pause("no open order");
+            return;
+        }
         AsbConfigFile.MakerSettings current = config.read();
         AsbConfigFile.MakerSettings paused =
                 new AsbConfigFile.MakerSettings(BigDecimal.ZERO, BigDecimal.ZERO, current.askSpread());
@@ -752,6 +772,18 @@ public class EigenwalletTradingApi implements AutoCloseable {
         BigDecimal desiredMin = Units.satsToBtc(minSwap);
 
         BigDecimal limit = Units.satsToBtc(order.getLimitPriceSats());
+        if (fixedPrice != null) {
+            // the rate is the limit itself: no spread, no repricing; restart only for a new swap size
+            fixedPrice.setPrice(limit);
+            if (force) {
+                fixedPrice.resume(); // a new order; later syncs leave a pause (for example a fee guard) alone
+            }
+            if (current.maxBuyBtc().compareTo(desiredMax) != 0 || current.minBuyBtc().compareTo(desiredMin) != 0
+                    || current.askSpread().signum() != 0) {
+                writeAndRestart(new AsbConfigFile.MakerSettings(desiredMin, desiredMax, BigDecimal.ZERO));
+            }
+            return;
+        }
         BigDecimal target = limit.multiply(BigDecimal.ONE.add(options.spreadBuffer()), MC);
 
         AsbRpcClient.Quote quote = rpc.getCurrentQuote();

@@ -372,4 +372,35 @@ class EigenwalletTradingApiTest {
             return now;
         }
     }
+
+    @Test
+    void fixedPriceSellsAtTheLimitAndStopsWithoutRestart() throws Exception {
+        try (eigenwallet.client.FixedPriceFeed feed = eigenwallet.client.FixedPriceFeed.start(bd("0.5"), 0)) {
+            api.withFixedPrice(feed);
+            asb.referencePrice = bd("0.0042");           // what the ASB reads from the feed
+            Order order = api.sellXmrExact(bd("2"), bd("0.0042"), bd("0.001"), bd("0.0084"));
+
+            assertNum("0.0042", feed.getPrice());
+            assertFalse(feed.isPaused());
+            assertNum("0.0084", order.getTargetBtc());   // exactly 2 x limit, no buffer
+            assertNum("0", asb.loaded().askSpread());
+            assertEquals(1, asb.restarts);
+
+            api.cancel(order.getId());
+            assertTrue(feed.isPaused());                 // no price: the ASB quotes nothing
+            assertEquals(1, asb.restarts);
+
+            // same swap sizes again: no restart at all
+            Order again = api.sellXmrExact(bd("2"), bd("0.0042"), bd("0.001"), bd("0.0084"));
+            assertEquals(OrderStatus.OPEN, again.getStatus());
+            assertFalse(feed.isPaused());
+            assertEquals(1, asb.restarts);
+
+            clock.advance(Duration.ofHours(1));
+            feed.pause("fee guard");
+            api.sync();                                  // never reprices in fixed mode, keeps a pause
+            assertEquals(1, asb.restarts);
+            assertTrue(feed.isPaused());
+        }
+    }
 }
