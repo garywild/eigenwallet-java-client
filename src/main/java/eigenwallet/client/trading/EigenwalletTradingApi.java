@@ -939,11 +939,16 @@ public class EigenwalletTradingApi implements AutoCloseable {
 
     /** Recomputes the BTC target of an order sized in XMR from the ASB's current price. */
     private void retarget(Order order) {
-        AsbRpcClient.Quote quote = rpc.getCurrentQuote();
-        if (quote.priceSats() <= 0) {
-            return;
+        long price;
+        if (fixedPrice != null) {
+            price = order.getLimitPriceSats();       // a fixed price: the quote is the limit, no need to ask
+        } else {
+            AsbRpcClient.Quote quote = rpc.getCurrentQuote();
+            if (quote.priceSats() <= 0) {
+                return;
+            }
+            price = Math.max(quote.priceSats(), order.getLimitPriceSats());
         }
-        long price = Math.max(quote.priceSats(), order.getLimitPriceSats());
         long remainingBtc = BigDecimal.valueOf(order.getRemainingXmrPico()).multiply(BigDecimal.valueOf(price))
                 .movePointLeft(12).setScale(0, RoundingMode.DOWN).longValueExact();
         order.setTargetBtcSats(order.getFilledBtcSats() + order.getPendingBtcSats() + remainingBtc);

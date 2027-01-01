@@ -345,7 +345,9 @@ public class AsbRpcClient {
     static boolean isNotReadyMessage(String message) {
         String m = message == null ? "" : message.toLowerCase(java.util.Locale.ROOT);
         return m.contains("not synchronized") || m.contains("not synced") || m.contains("still syncing")
-                || m.contains("unlocked monero balance") || m.contains("not ready");
+                || m.contains("unlocked monero balance") || m.contains("not ready")
+                // no rate (yet): right after a start, or while a fixed-price feed is paused or not running
+                || m.contains("failed to get latest rate");
     }
 
     private static <T> T convert(JsonNode node, Class<T> type) {
