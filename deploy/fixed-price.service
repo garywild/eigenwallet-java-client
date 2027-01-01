@@ -1,0 +1,11 @@
+[Unit]
+Description=Vaste XMR/BTC-prijs voor de ASB (nep-HTX op 127.0.0.1:9955)
+Before=asb.service
+
+[Service]
+ExecStart=%h/bin/fixed-price
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

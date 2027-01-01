@@ -199,3 +199,33 @@ The ASB only computes a quote when someone asks for one (and keeps it for about 
 Other things worth knowing:
 - `Failed to make quote … Wallet is not synchronized` right after a start: the Monero wallet is catching up. Wait.
 - `Computed quote` lines stop while the ASB keeps running: it hangs (often a public node or server that stopped answering). `AsbWatchdog` restarts it after three missed quotes; by hand: `systemctl --user restart asb`.
+
+## Vaste prijs (fixed-price)
+
+Standaard rekent de ASB met de marktprijs plus `ask_spread`. Wil je voor precies één prijs verkopen, laat de
+ASB dan zijn koers uit `fixed-price` halen: een kleine server op 127.0.0.1:9955 die zich voordoet als de
+HTX-bron en het getal uit `~/eigenwallet-mainnet/fixed-price.txt` teruggeeft.
+
+```bash
+cp deploy/fixed-price ~/bin/ && chmod +x ~/bin/fixed-price
+cp deploy/fixed-price.service ~/.config/systemd/user/
+echo 0.00814 > ~/eigenwallet-mainnet/fixed-price.txt
+systemctl --user daemon-reload && systemctl --user enable --now fixed-price
+```
+
+In `config.toml` onder `[maker]`:
+
+```toml
+ask_spread = 0
+price_ticker_source_kraken_enabled = false
+price_ticker_source_bitfinex_enabled = false
+price_ticker_source_hyperliquid_enabled = false
+price_ticker_source_htx_enabled = true
+price_ticker_rest_url_htx = "http://127.0.0.1:9955/market/detail/merged"
+```
+
+Dan `systemctl --user restart asb`. Een andere prijs: zet een ander getal in het bestand; de ASB neemt hem
+binnen ongeveer 40 seconden over, zonder herstart. Let op: de ASB volgt de markt dan niet meer. Stijgt de markt
+ver boven je prijs, dan verkoop je goedkoop. Is het bestand leeg of ongeldig, of draait fixed-price niet, dan
+heeft de ASB na 10 minuten geen prijs en verkoopt hij niets. Terug naar de marktprijs: zet de bronnen weer op
+`true`, haal de `price_ticker_rest_url_htx`-regel weg en herstart de ASB.
