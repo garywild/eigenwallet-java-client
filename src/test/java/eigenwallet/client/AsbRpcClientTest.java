@@ -57,6 +57,17 @@ class AsbRpcClientTest {
     }
 
     @Test
+    void slowAsbIsNotReady() throws Exception {
+        try (java.net.ServerSocket silent = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress())) {
+            AsbRpcClient slow = new AsbRpcClient(java.net.URI.create("http://127.0.0.1:" + silent.getLocalPort()),
+                    FakeAsb.PASSWORD, java.time.Duration.ofMillis(300));
+            EigenwalletException e = assertThrows(EigenwalletException.class, slow::getCurrentQuote);
+            assertEquals(EigenwalletException.Reason.NOT_READY, e.getReason());
+            assertTrue(e.getMessage().contains("busy"), e.getMessage());
+        }
+    }
+
+    @Test
     void walletStillSyncingIsNotReady() {
         asb.quoteError = "Failed to compute quote: Failed to get unlocked Monero balance";
         asb.quoteErrorsLeft = 1;

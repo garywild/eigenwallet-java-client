@@ -242,6 +242,15 @@ class EigenwalletTradingApiTest {
     }
 
     @Test
+    void placingWaitsWhileTheAsbIsStillSyncing() {
+        asb.quoteError = "Failed to compute quote: Wallet is not synchronized";
+        asb.quoteErrorsLeft = 1;
+        Order order = api.sellXmr(bd("1"), bd("0.0042"));
+        assertEquals(OrderStatus.OPEN, order.getStatus());
+        assertEquals(0, asb.quoteErrorsLeft);
+    }
+
+    @Test
     void restartWaitsUntilTheAsbCanQuoteAgain() {
         api.sellXmr(bd("1"), bd("0.0042"));
         asb.quoteError = "Failed to compute quote: Wallet is not synchronized";

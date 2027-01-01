@@ -30,7 +30,7 @@ mv ~/eigenwallet-mainnet/orders.json ~/eigenwallet-vault/orders.json
    <dependency>
        <groupId>io.github.garywild</groupId>
        <artifactId>eigenwallet-java-client</artifactId>
-       <version>0.2.1</version>
+       <version>0.2.2</version>
    </dependency>
    ```
    Then right-click the project > **Maven** > **Update Project**.

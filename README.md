@@ -165,6 +165,10 @@ Options (swap size defaults, buffer, tolerance, restart interval) are set with `
 
 ## Changes
 
+**0.2.2**
+- Placing a sell order right after the ASB (re)started waits until the ASB can quote (at most `restartWaitTimeout`, 5 min) instead of failing the order.
+- An RPC call that times out (the ASB runs but is busy, typically syncing its wallets after a start) is `NOT_READY`, so it is retried quietly.
+
 **0.2.1**
 - `TakerCli` stops with "Is the vault locked? Run eigenwallet-unlock" when its data dir is a link into a locked vault, instead of the CLI's "Error reading the log directory/files … File exists (os error 17)". Also without `withVault(...)`.
 

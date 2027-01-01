@@ -300,6 +300,10 @@ public class AsbRpcClient {
             throw new EigenwalletException("ASB not reachable at " + endpoint + " (" + method + "). Is the ASB "
                     + "running and the vault unlocked? Check: systemctl --user status asb",
                     EigenwalletException.Reason.UNREACHABLE, null, e);
+        } catch (java.net.http.HttpTimeoutException e) {
+            throw new EigenwalletException("ASB did not answer " + method + " within " + timeout.toSeconds()
+                    + " s. It is running but busy, usually still syncing its wallets after a start; wait a few "
+                    + "minutes (journalctl --user -u asb -f)", EigenwalletException.Reason.NOT_READY, null, e);
         } catch (IOException e) {
             String detail = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
             throw new EigenwalletException("ASB RPC " + method + " failed: " + detail,

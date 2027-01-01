@@ -415,6 +415,9 @@ public class EigenwalletTradingApi implements AutoCloseable {
                 Units.btcToSats(limitPrice), Units.btcToSats(minSwapBtc), Units.btcToSats(maxSwapBtc), now);
         order.setTargetXmrPico(targetXmrPico);
 
+        // right after the ASB (re)started it may not quote yet: wait for it rather than fail the order
+        waitUntilReady();
+
         Set<String> existing = new HashSet<>();
         for (AsbRpcClient.Swap s : rpc.getSwaps()) {
             existing.add(s.swapId());
@@ -857,10 +860,17 @@ public class EigenwalletTradingApi implements AutoCloseable {
      */
     private void waitUntilReady() {
         long deadline = System.nanoTime() + options.restartWaitTimeout().toNanos();
+        boolean logged = false;
         while (!rpc.isReachable()) {
+            if (!logged) {
+                LOG.log(System.Logger.Level.INFO, "Waiting for the ASB to answer (at most "
+                        + options.restartWaitTimeout() + ")");
+                logged = true;
+            }
             if (System.nanoTime() >= deadline) {
-                throw new EigenwalletException("ASB RPC not reachable " + options.restartWaitTimeout()
-                        + " after restart", EigenwalletException.Reason.UNREACHABLE, null, null);
+                throw new EigenwalletException("ASB RPC did not answer within " + options.restartWaitTimeout()
+                        + ". Is the ASB running and the vault unlocked? (systemctl --user status asb)",
+                        EigenwalletException.Reason.UNREACHABLE, null, null);
             }
             sleep(2000);
         }
@@ -873,9 +883,13 @@ public class EigenwalletTradingApi implements AutoCloseable {
                     return; // not a start-up problem; sync() will report it
                 }
                 if (System.nanoTime() >= deadline) {
-                    LOG.log(System.Logger.Level.INFO, "ASB restarted but cannot quote yet (" + e.getMessage()
-                            + "); continuing");
+                    LOG.log(System.Logger.Level.INFO, "ASB cannot quote yet (" + e.getMessage() + "); continuing");
                     return;
+                }
+                if (!logged) {
+                    LOG.log(System.Logger.Level.INFO, "Waiting until the ASB can quote (" + e.getMessage()
+                            + "), at most " + options.restartWaitTimeout());
+                    logged = true;
                 }
             }
             sleep(2000);
