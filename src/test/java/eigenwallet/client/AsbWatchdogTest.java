@@ -118,6 +118,67 @@ class AsbWatchdogTest {
         assertEquals(0, asb.restarts);
     }
 
+    @Test
+    void unreachableOnionIsRestartedAfterThirtyMinutes() {
+        asb.onionReachable = false;
+        assertEquals(AsbWatchdog.Result.ONION_UNREACHABLE, watchdog.check());
+        clock.advance(Duration.ofMinutes(20));
+        assertEquals(AsbWatchdog.Result.ONION_UNREACHABLE, watchdog.check());
+        clock.advance(Duration.ofMinutes(11));
+        assertEquals(AsbWatchdog.Result.RESTARTED_ONION, watchdog.check());
+        assertEquals(1, asb.restarts);
+
+        // still unreachable: the 30 minutes start again, and at most one such restart per hour
+        assertEquals(AsbWatchdog.Result.ONION_UNREACHABLE, watchdog.check());
+        clock.advance(Duration.ofMinutes(31));
+        assertEquals(AsbWatchdog.Result.NOT_RESTARTED_TOO_SOON, watchdog.check());
+        clock.advance(Duration.ofMinutes(30));
+        assertEquals(AsbWatchdog.Result.RESTARTED_ONION, watchdog.check());
+        assertEquals(2, asb.restarts);
+    }
+
+    @Test
+    void reachableAgainResetsTheOnionTimer() {
+        asb.onionReachable = false;
+        watchdog.check();
+        clock.advance(Duration.ofMinutes(25));
+        asb.onionReachable = true;
+        assertEquals(AsbWatchdog.Result.OK, watchdog.check());
+        asb.onionReachable = false;
+        clock.advance(Duration.ofMinutes(10));
+        assertEquals(AsbWatchdog.Result.ONION_UNREACHABLE, watchdog.check());
+        assertEquals(0, asb.restarts);
+    }
+
+    @Test
+    void unreachableOnionWithAPlainAddressIsLeftAlone() {
+        asb.onionReachable = false;
+        asb.clearnetAddress = true;
+        watchdog.check();
+        clock.advance(Duration.ofHours(2));
+        assertEquals(AsbWatchdog.Result.OK, watchdog.check());
+        assertEquals(0, asb.restarts);
+    }
+
+    @Test
+    void unreachableOnionDuringASwapIsNotRestarted() {
+        asb.onionReachable = false;
+        asb.addSwap("s1", 100_000, "btc is locked", false);
+        watchdog.check();
+        clock.advance(Duration.ofMinutes(31));
+        assertEquals(AsbWatchdog.Result.NOT_RESTARTED_SWAP_RUNNING, watchdog.check());
+        assertEquals(0, asb.restarts);
+    }
+
+    @Test
+    void onionCheckCanBeTurnedOff() {
+        watchdog.withOnionCheck(null, Duration.ofHours(1));
+        asb.onionReachable = false;
+        watchdog.check();
+        clock.advance(Duration.ofHours(2));
+        assertEquals(AsbWatchdog.Result.OK, watchdog.check());
+    }
+
     static final class MutableClock extends Clock {
         private Instant now;
 

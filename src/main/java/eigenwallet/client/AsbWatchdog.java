@@ -20,7 +20,13 @@ import java.util.concurrent.TimeUnit;
  *   <li>no swap is running (a restart mid-swap is survivable but not needed), and</li>
  *   <li>the last restart by this watchdog is at least {@code minTimeBetweenRestarts} ago.</li>
  * </ul>
- * It does <i>not</i> restart for "Wallet is not synchronized" (the ASB is catching up after a start; a restart would
+ * <p>It also watches the Tor onion service. When the ASB can only be reached over Tor (it announces no other address)
+ * and its onion service has been unreachable for {@code onionUnreachableFor} (default 30 minutes; the descriptor
+ * upload keeps failing, so no taker can find it), it restarts the ASB too, with the same two conditions and at most
+ * once per {@code minTimeBetweenOnionRestarts} (default 1 hour). A restart makes Tor build fresh circuits, which
+ * usually gets the descriptor published again.
+ *
+ * <p>It does <i>not</i> restart for "Wallet is not synchronized" (the ASB is catching up after a start; a restart would
  * only start that again), a wrong password, or an ASB that is not running at all (a locked vault or a stopped
  * service; restarting cannot fix that).
  *
@@ -39,8 +45,12 @@ public final class AsbWatchdog implements AutoCloseable {
         OK,
         /** The quote request timed out; not enough times in a row yet to restart. */
         HANGING,
-        /** The ASB was restarted. */
+        /** The ASB was restarted because it stopped answering quote requests. */
         RESTARTED,
+        /** The ASB was restarted because its onion service stayed unreachable. */
+        RESTARTED_ONION,
+        /** The onion service is unreachable; not long enough yet to restart. */
+        ONION_UNREACHABLE,
         /** It hangs, but a swap is running, so it was not restarted. */
         NOT_RESTARTED_SWAP_RUNNING,
         /** It hangs, but the watchdog restarted it recently, so it waits. */
@@ -64,8 +74,13 @@ public final class AsbWatchdog implements AutoCloseable {
     private final Duration minTimeBetweenRestarts;
     private final Clock clock;
 
+    private Duration onionUnreachableFor = Duration.ofMinutes(30);
+    private Duration minTimeBetweenOnionRestarts = Duration.ofHours(1);
+
     private int timeoutsInARow;
     private Instant lastRestart = Instant.EPOCH;
+    private Instant lastOnionRestart = Instant.EPOCH;
+    private Instant onionUnreachableSince;
     private int restarts;
     private ScheduledExecutorService scheduler;
 
@@ -87,6 +102,16 @@ public final class AsbWatchdog implements AutoCloseable {
         this.clock = Objects.requireNonNull(clock);
     }
 
+    /**
+     * Sets when an unreachable onion service leads to a restart; {@code null} for {@code unreachableFor} turns the
+     * onion check off.
+     */
+    public synchronized AsbWatchdog withOnionCheck(Duration unreachableFor, Duration minTimeBetweenRestarts) {
+        this.onionUnreachableFor = unreachableFor;
+        this.minTimeBetweenOnionRestarts = Objects.requireNonNull(minTimeBetweenRestarts);
+        return this;
+    }
+
     /** One check; {@link #start()} calls this every interval. */
     public synchronized Result check() {
         try {
@@ -95,7 +120,7 @@ public final class AsbWatchdog implements AutoCloseable {
                 LOG.log(System.Logger.Level.INFO, "ASB answers quote requests again");
             }
             timeoutsInARow = 0;
-            return Result.OK;
+            return checkOnion();
         } catch (EigenwalletException e) {
             if (!timedOut(e)) {
                 timeoutsInARow = 0;
@@ -138,11 +163,65 @@ public final class AsbWatchdog implements AutoCloseable {
         }
         LOG.log(System.Logger.Level.WARNING, "ASB did not answer " + timeoutsInARow
                 + " quote requests in a row and no swap is running: restarting it");
+        restart(now);
+        return Result.RESTARTED;
+    }
+
+    private void restart(Instant now) {
         restarter.restart();
         restarts++;
         lastRestart = now;
         timeoutsInARow = 0;
-        return Result.RESTARTED;
+        onionUnreachableSince = null;
+    }
+
+    /** The ASB answers; checks whether takers can actually reach it over Tor. */
+    private Result checkOnion() {
+        if (onionUnreachableFor == null) {
+            return Result.OK;
+        }
+        AsbRpcClient.OnionServiceStatus onion;
+        List<String> addresses;
+        try {
+            onion = rpc.onionServiceStatus();
+            addresses = rpc.multiaddresses();
+        } catch (EigenwalletException e) {
+            return Result.OK; // cannot tell; the quote works, so leave it
+        }
+        boolean onlyOnion = !addresses.isEmpty() && addresses.stream().allMatch(a -> a.contains("/onion3/"));
+        if (onion.reachable() || !onlyOnion) {
+            if (onionUnreachableSince != null) {
+                LOG.log(System.Logger.Level.INFO, "Tor onion service reachable again (" + onion.state() + ")");
+            }
+            onionUnreachableSince = null;
+            return Result.OK;
+        }
+        Instant now = clock.instant();
+        if (onionUnreachableSince == null) {
+            onionUnreachableSince = now;
+            LOG.log(System.Logger.Level.WARNING, "Tor onion service unreachable (" + onion.state()
+                    + "): no taker can reach the ASB. Restarting it if this lasts " + onionUnreachableFor);
+        }
+        if (Duration.between(onionUnreachableSince, now).compareTo(onionUnreachableFor) < 0) {
+            return Result.ONION_UNREACHABLE;
+        }
+        if (Duration.between(lastOnionRestart, now).compareTo(minTimeBetweenOnionRestarts) < 0) {
+            return Result.NOT_RESTARTED_TOO_SOON;
+        }
+        List<AsbRpcClient.Swap> swaps;
+        try {
+            swaps = rpc.getSwaps();
+        } catch (EigenwalletException e) {
+            return Result.NOT_RESTARTED_SWAPS_UNKNOWN;
+        }
+        if (swaps.stream().anyMatch(s -> !s.completed())) {
+            return Result.NOT_RESTARTED_SWAP_RUNNING;
+        }
+        LOG.log(System.Logger.Level.WARNING, "Tor onion service unreachable since " + onionUnreachableSince
+                + " and no swap is running: restarting the ASB so Tor tries again");
+        restart(now);
+        lastOnionRestart = now;
+        return Result.RESTARTED_ONION;
     }
 
     /** Starts checking every interval on a background thread. */

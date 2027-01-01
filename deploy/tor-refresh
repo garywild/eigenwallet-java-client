@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# tor-refresh — laat de ASB zijn Tor-netwerkinformatie opnieuw ophalen, voor als zijn onion-dienst
+# onbereikbaar blijft (asb-rpc onion_service_status: "reachable": false, DescriptorUpload-fouten).
+#
+#   tor-refresh            controleert, ververst en wacht tot 15 minuten op een bereikbare onion-dienst
+#   tor-refresh --force    ook als de ASB-swaps niet te controleren zijn (ASB draait niet)
+#
+# Wat het doet:
+#   1. weigert als de kluis dicht is, of als de ASB een onafgeronde swap heeft;
+#   2. stopt de ASB;
+#   3. zet ALLEEN tor/cache opzij (wordt tor/cache.old). tor/state blijft staan: daarin staan de
+#      sleutels van je onion-adres, dus je adres verandert niet;
+#   4. start de ASB en toont elke 30 seconden de status van de onion-dienst.
+#
+# Instellingen: ASB_DIR (standaard ~/.local/share/xmr-btc-swap/asb/mainnet), WAIT_MINUTES (15).
+# Wachtwoord: zoals asb-rpc (ASB_RPC_PASSWORD, zet het met: . ~/bin/asb-login).
+set -uo pipefail
+
+ASB_DIR="${ASB_DIR:-$HOME/.local/share/xmr-btc-swap/asb/mainnet}"
+WAIT_MINUTES="${WAIT_MINUTES:-15}"
+FORCE="${1:-}"
+RPC="$(command -v asb-rpc || echo "$HOME/bin/asb-rpc")"
+
+die() { echo "✗ $*" >&2; exit 1; }
+
+[ -x "$RPC" ] || die "asb-rpc niet gevonden (install -m 700 deploy/asb-rpc ~/bin/)"
+command -v jq >/dev/null || die "jq ontbreekt: sudo apt install -y jq"
+[ -d "$ASB_DIR" ] || die "$ASB_DIR bestaat niet — is de kluis open? (eigenwallet-unlock)"
+TOR="$ASB_DIR/tor"
+[ -d "$TOR/state" ] || die "$TOR/state niet gevonden; klopt ASB_DIR? Er is niets veranderd."
+
+if [ -z "${ASB_RPC_PASSWORD:-}" ] && [ -z "${ASB_RPC_PASSWORD_FILE:-}" ]; then
+  read -r -s -p "ASB RPC-wachtwoord: " ASB_RPC_PASSWORD </dev/tty; echo >&2
+  export ASB_RPC_PASSWORD
+fi
+
+# 1. Geen swap onderbreken
+if systemctl --user is-active --quiet asb; then
+  if swaps="$("$RPC" get_swaps 2>/dev/null)"; then
+    running="$(jq -r '.[] | select(.completed | not) | "  \(.swap_id)  \(.state)"' <<<"$swaps")"
+    if [ -n "$running" ]; then
+      echo "✗ Er loopt een swap; de ASB wordt niet gestopt:" >&2
+      echo "$running" >&2
+      exit 1
+    fi
+    echo "✓ Geen lopende swaps"
+    before="$("$RPC" onion_service_status 2>/dev/null | jq -r '"\(.state), bereikbaar: \(.reachable)"')"
+    echo "  Onion-dienst nu: ${before:-onbekend}"
+  elif [ "$FORCE" != "--force" ]; then
+    die "Kan de swaps niet opvragen (wachtwoord? asb-rpc get_swaps). Niets veranderd. Met --force toch doorgaan."
+  fi
+fi
+
+# 2. Stoppen
+echo "… ASB stoppen"
+systemctl --user stop asb || die "Stoppen mislukt"
+
+# 3. Alleen de cache opzij zetten
+if [ -d "$TOR/cache" ]; then
+  rm -rf -- "$TOR/cache.old"
+  mv -- "$TOR/cache" "$TOR/cache.old" || { systemctl --user start asb; die "Cache verplaatsen mislukt; ASB weer gestart"; }
+  echo "✓ tor/cache → tor/cache.old (tor/state met je onion-sleutels blijft staan)"
+else
+  echo "  (geen tor/cache gevonden; alleen herstarten)"
+fi
+
+# 4. Starten en volgen
+systemctl --user start asb || die "Starten mislukt: journalctl --user -u asb -n 30"
+echo "… ASB gestart; wachten op de onion-dienst (maximaal $WAIT_MINUTES minuten)"
+end=$(( $(date +%s) + WAIT_MINUTES * 60 ))
+while [ "$(date +%s)" -lt "$end" ]; do
+  sleep 30
+  status="$("$RPC" onion_service_status 2>/dev/null)" || { echo "  ASB nog niet bereikbaar…"; continue; }
+  state="$(jq -r .state <<<"$status")"
+  reachable="$(jq -r .reachable <<<"$status")"
+  echo "  $(date +%H:%M:%S)  $state, bereikbaar: $reachable"
+  if [ "$reachable" = true ]; then
+    echo "✓ Onion-dienst bereikbaar. Controleer met: market-offers"
+    echo "  Werkt het blijvend, dan mag $TOR/cache.old weg."
+    exit 0
+  fi
+done
+echo "! Na $WAIT_MINUTES minuten nog niet bereikbaar. De ASB blijft het proberen;" >&2
+echo "  kijk later opnieuw: asb-rpc onion_service_status" >&2
+exit 3

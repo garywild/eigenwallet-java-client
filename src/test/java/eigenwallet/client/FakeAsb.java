@@ -45,6 +45,8 @@ public final class FakeAsb implements AutoCloseable {
     public volatile boolean onionReachable = true;
     public volatile String onionProblem;
     public volatile int connections = 16;
+    /** Also announce a plain (clearnet) address next to the onion one. */
+    public volatile boolean clearnetAddress;
     public volatile String lastAuthHeader;
 
     private AsbConfigFile.MakerSettings loaded;
@@ -181,6 +183,9 @@ public final class FakeAsb implements AutoCloseable {
             case "multiaddresses" -> {
                 ArrayNode arr = MAPPER.createArrayNode();
                 arr.add("/onion3/fakefakefake:9939");
+                if (clearnetAddress) {
+                    arr.add("/dns4/maker.example/tcp/9939");
+                }
                 result.set("multiaddresses", arr);
                 response.set("result", result);
             }

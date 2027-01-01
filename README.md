@@ -129,7 +129,7 @@ try (AsbWatchdog watchdog = new AsbWatchdog(rpc, restarter).start()) {   // chec
 }
 ```
 
-It only restarts after three quote requests in a row timed out, never while a swap is running, and at most once per 15 minutes. "Wallet is not synchronized" (catching up after a start), a wrong password or an ASB that is not running are left alone. It only works while your program runs.
+It only restarts after three quote requests in a row timed out, never while a swap is running, and at most once per 15 minutes. It also restarts an ASB whose Tor onion service stays unreachable for 30 minutes while it has no other address (at most once an hour), because then no taker can reach it. "Wallet is not synchronized" (catching up after a start), a wrong password or an ASB that is not running are left alone. It only works while your program runs.
 
 ### Errors
 
@@ -177,6 +177,10 @@ Options (swap size defaults, buffer, tolerance, restart interval) are set with `
 `TakerCli.startBuyXmr(...)` returns a `BuyXmrProcess` that reports stage, deposit address, chosen maker, locked amount and final state. `history`/`historyEntries`, `resume`, `cancelAndRefund`, `balance` and `withdrawBtc` are there too. Don't use the CLI while the GUI has the same data directory open.
 
 ## Changes
+
+**0.3.1**
+- `AsbWatchdog` also restarts the ASB when it can only be reached over Tor and its onion service has been unreachable for 30 minutes (no swap running, at most once an hour). `withOnionCheck(...)` changes or turns off this check.
+- `deploy/tor-refresh` and a troubleshooting section in `deploy/README.md` for an ASB that takers cannot find.
 
 **0.3.0**
 - `AsbWatchdog`: restarts the ASB when it keeps running but stops answering quote requests (three timeouts in a row, no swap running, at most once per 15 minutes). It leaves a syncing, stopped or locked ASB alone.

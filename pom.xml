@@ -6,7 +6,7 @@
 
     <groupId>io.github.garywild</groupId>
     <artifactId>eigenwallet-java-client</artifactId>
-    <version>0.3.0</version>
+    <version>0.3.1</version>
     <packaging>jar</packaging>
 
     <name>eigenwallet Java Client</name>

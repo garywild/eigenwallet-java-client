@@ -26,7 +26,7 @@ All paths can be changed with environment variables. See the top of `vault-init.
 sudo apt install -y gocryptfs
 cd /path/to/eigenwallet-java-client
 mkdir -p ~/bin && install -m 700 deploy/eigenwallet-unlock deploy/eigenwallet-lock deploy/asb-rpc \
-  deploy/asb-login deploy/market-offers deploy/vault-backup.sh ~/bin/
+  deploy/asb-login deploy/market-offers deploy/vault-backup.sh deploy/tor-refresh ~/bin/
 grep -q 'HOME/bin' ~/.bashrc || echo 'export PATH="$HOME/bin:$PATH"' >> ~/.bashrc   # then open a new terminal
 
 # Stop the ASB and any swap CLI first, then choose:
@@ -150,3 +150,33 @@ asb-rpc get_swaps
 - The password goes to curl on stdin, so it does not show up in `ps`.
 - Exit codes: 0 ok, 2 usage, 3 ASB not reachable or time-out, 4 password refused, 5 unexpected reply, 6 RPC error (e.g. unknown method).
 - `ASB_RPC_URL` overrides the default `http://127.0.0.1:9944`.
+
+## Troubleshooting: takers cannot find your ASB
+
+Your ASB is registered at the rendezvous points, but `market-offers` (or the eigenwallet app) does not list it, not even with "geen voorraad". Check its Tor onion service:
+
+```bash
+asb-rpc onion_service_status | jq '{state, reachable}'
+```
+
+| State | Meaning |
+|---|---|
+| `Running`, reachable `true` | Fine. |
+| `DegradedReachable`, reachable `true` | The onion descriptor was published on *some* Tor directory servers. Some takers find you, others do not. |
+| `DegradedUnreachable`, reachable `false` | The descriptor could not be published anywhere (`DescriptorUpload … Timeout`). With only an onion address, **nobody** can reach your ASB. |
+
+Fixes, in this order:
+
+1. **`tor-refresh`**: checks that no swap runs, stops the ASB, moves only `tor/cache` aside (the keys of your onion address in `tor/state` stay, so the address does not change), starts the ASB and shows the onion status every 30 seconds for up to 15 minutes. Messages are in Dutch.
+2. **Let it be fixed automatically**: `AsbWatchdog` (in the Java programs) restarts the ASB when the onion service has been unreachable for 30 minutes and no swap runs, at most once an hour.
+3. **A second route that does not show your home IP**: a VPN with port forwarding, or a small VPS that forwards TCP 9939 to your machine over WireGuard. Announce that address in `config.toml` under `[network]` with `external_addresses = ["/dns4/<name>/tcp/9939"]`. (Forwarding port 9939 in your own router also works, but then your home IP is public as a maker's address.)
+
+**What the outside world sees:** your own `market-offers` runs on the same machine as the ASB. To see what takers see, open the eigenwallet app on a phone over mobile data. In the ASB log, incoming quote requests show up as `bid-quote` lines; none at all means nobody reached you:
+
+```bash
+journalctl --user -u asb --since "-15 min" -o cat | grep -c bid-quote
+```
+
+Other things worth knowing:
+- `Failed to make quote … Wallet is not synchronized` right after a start: the Monero wallet is catching up. Wait.
+- `Computed quote` lines stop while the ASB keeps running: it hangs (often a public node or server that stopped answering). `AsbWatchdog` restarts it after three missed quotes; by hand: `systemctl --user restart asb`.
