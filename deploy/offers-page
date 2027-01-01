@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# offers-page — schrijft een overzicht van alle XMR-aanbiedingen naar een webpagina op je eigen computer,
+# met je eigen ASB erin (zijn prijs komt rechtstreeks van je ASB, want de zoekactie vindt hem vanaf
+# dezelfde computer vaak niet) en of kopers hem kunnen bereiken.
+#
+#   offers-page            zoekt 120 seconden en schrijft ~/eigenwallet-mainnet/offers/index.html
+#   offers-page 60         zoekt 60 seconden
+#
+# Met de timer (offers-page.timer) gebeurt dat elke 10 minuten; de pagina ververst zich in je browser
+# elke minuut: open file:///home/<jij>/eigenwallet-mainnet/offers/index.html
+# Naast de pagina staat offers.json met dezelfde gegevens (voor eigen programma's).
+#
+# De kluis moet open zijn (de swap CLI bewaart zijn gegevens daarin). Tijdens een koop (buy-xmr) slaat
+# het een ronde over, omdat twee swap CLI's niet tegelijk dezelfde gegevens mogen gebruiken.
+#
+# Instellingen (omgeving, standaard tussen haakjes):
+#   OFFERS_DIR     (~/eigenwallet-mainnet/offers)
+#   SWAP_BIN       (~/eigenwallet-mainnet/taker/swap)
+#   TAKER_DATA     (~/eigenwallet-mainnet/taker-data)
+#   ELECTRUM_RPC   (dezelfde drie servers als market-offers)
+#   RPC-wachtwoord: ASB_RPC_PASSWORD, of het bestand in ASB_RPC_PASSWORD_FILE. Zonder wachtwoord
+#   ontbreekt alleen je eigen regel.
+set -uo pipefail
+
+OFFERS_DIR="${OFFERS_DIR:-$HOME/eigenwallet-mainnet/offers}"
+SWAP_BIN="${SWAP_BIN:-$HOME/eigenwallet-mainnet/taker/swap}"
+TAKER_DATA="${TAKER_DATA:-$HOME/eigenwallet-mainnet/taker-data}"
+ELECTRUM_RPC="${ELECTRUM_RPC:-ssl://electrum.blockstream.info:50002,ssl://bitcoin.stackwallet.com:50002,tcp://electrum.eigenwallet.org:22293}"
+SECONDS_TO_SEARCH="${1:-120}"
+RPC="$(command -v asb-rpc || echo "$HOME/bin/asb-rpc")"
+
+mkdir -p -- "$OFFERS_DIR"
+now="$(date -Iseconds)"
+
+# Een pagina met alleen een melding (kluis dicht, fout), zodat je in de browser ziet wat er is.
+notice_page() {
+  cat >"$OFFERS_DIR/index.html.tmp" <<HTML
+<!doctype html><html lang="nl"><head><meta charset="utf-8"><meta http-equiv="refresh" content="60">
+<title>XMR-aanbiedingen</title></head><body style="font-family:sans-serif;margin:2em">
+<h1>XMR-aanbiedingen</h1><p><b>$1</b></p><p>Bijgewerkt: $now</p></body></html>
+HTML
+  mv -f -- "$OFFERS_DIR/index.html.tmp" "$OFFERS_DIR/index.html"
+}
+
+command -v jq >/dev/null || { echo "jq ontbreekt: sudo apt install -y jq" >&2; exit 2; }
+if [ ! -e "$TAKER_DATA" ]; then
+  notice_page "De kluis is dicht ($TAKER_DATA niet bereikbaar). Voer eigenwallet-unlock uit."
+  echo "Kluis dicht; pagina bijgewerkt met een melding." >&2
+  exit 0
+fi
+if pgrep -f -- "^$SWAP_BIN .*(buy-xmr|resume)" >/dev/null; then
+  echo "Er loopt een koop met de swap CLI; deze ronde overgeslagen." >&2
+  exit 0
+fi
+
+# 1. Alle makers
+electrum=()
+IFS=',' read -r -a urls <<<"$ELECTRUM_RPC"
+for u in "${urls[@]}"; do electrum+=(--electrum-rpc "$u"); done
+log="$(mktemp)"
+trap 'rm -f "$log"' EXIT
+"$SWAP_BIN" -d "$TAKER_DATA" --json list-sellers --duration-seconds "$SECONDS_TO_SEARCH" --enable-tor \
+  "${electrum[@]}" >"$log" 2>&1
+sellers="$(grep '"sellers"' "$log" | tail -n 1)"
+if [ -z "$sellers" ]; then
+  notice_page "Zoeken naar makers mislukt. Zie: journalctl --user -u offers-page -n 30"
+  tail -n 10 "$log" >&2
+  exit 1
+fi
+
+# 2. Je eigen ASB, rechtstreeks gevraagd
+me='null'
+if [ -x "$RPC" ] && { [ -n "${ASB_RPC_PASSWORD:-}" ] || [ -n "${ASB_RPC_PASSWORD_FILE:-}" ]; }; then
+  peer="$("$RPC" peer_id 2>/dev/null | jq -r '.peer_id // empty' 2>/dev/null || true)"
+  quote="$("$RPC" get_current_quote 2>/dev/null || true)"
+  onion="$("$RPC" onion_service_status 2>/dev/null || true)"
+  requests="$(journalctl --user -u asb --since "-10 min" -o cat 2>/dev/null | grep -c "Computed quote" || true)"
+  if [ -n "$peer" ]; then
+    me="$(jq -n --arg peer "$peer" --argjson quote "${quote:-null}" --argjson onion "${onion:-null}" \
+      --argjson requests "${requests:-0}" \
+      '{peer_id: $peer, price_sat: ($quote.price // null), min_quantity_sat: ($quote.min_quantity // 0),
+        max_quantity_sat: ($quote.max_quantity // 0), onion_state: ($onion.state // "onbekend"),
+        reachable: ($onion.reachable // false), quote_requests_10min: $requests}' 2>/dev/null || echo null)"
+  fi
+fi
+
+# 3. Samenvoegen en opslaan
+jq -n --arg time "$now" --argjson s "$sellers" --argjson me "$me" '
+  ($s.sellers | map(select(.price_sat != null and .price_sat > 0 and .price_sat < 100000000))) as $all
+  | ($all | map(select(.peer_id != ($me.peer_id // "")))) as $others
+  | {time: $time, me: $me,
+     sellers: ($others + (if $me != null and $me.price_sat != null
+                          then [{peer_id: $me.peer_id, price_sat: $me.price_sat,
+                                 min_quantity_sat: $me.min_quantity_sat, max_quantity_sat: $me.max_quantity_sat,
+                                 me: true}] else [] end))
+              | sort_by(.price_sat)}' >"$OFFERS_DIR/offers.json.tmp" && mv -f -- "$OFFERS_DIR/offers.json.tmp" "$OFFERS_DIR/offers.json"
+
+# 4. De pagina
+jq -r '
+  def btc: . / 1e8 | tostring;
+  def stock: (.max_quantity_sat // 0) > 0;
+  (.sellers | map(select(stock))) as $live
+  | (.me) as $me
+  | ($live | map(select(.me | not)) | first) as $best
+  | ($live | map(.me == true) | index(true)) as $myrank
+  | "<!doctype html><html lang=\"nl\"><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"60\">",
+    "<title>XMR-aanbiedingen</title><style>",
+    "body{font-family:system-ui,sans-serif;margin:1.5em;color:#222}table{border-collapse:collapse;font-size:14px}",
+    "td,th{padding:4px 10px;border-bottom:1px solid #ddd;text-align:right}td.p{text-align:left;font-family:monospace}",
+    "tr.none td{color:#aaa}tr.me td{background:#fff3c4;font-weight:600}.ok{color:#137a2a}.bad{color:#b00020}",
+    ".box{display:inline-block;margin:0 1.5em 1em 0}.big{font-size:20px;font-weight:600}</style></head><body>",
+    "<h1>XMR-aanbiedingen</h1>",
+    "<div class=\"box\">Bijgewerkt<br><span class=\"big\">\(.time[0:19] | sub("T"; " "))</span></div>",
+    "<div class=\"box\">Makers met voorraad<br><span class=\"big\">\($live | length) van \(.sellers | length)</span></div>",
+    (if $best then "<div class=\"box\">Goedkoopste andere maker<br><span class=\"big\">\($best.price_sat | btc)</span></div>" else empty end),
+    (if $me == null then "<p>Je eigen ASB ontbreekt: geen RPC-wachtwoord voor offers-page, of de ASB draait niet.</p>"
+     else
+       "<div class=\"box\">Jouw ASB<br><span class=\"big\">" +
+         (if ($me.max_quantity_sat // 0) == 0 then "biedt niets aan" else "plek \($myrank + 1) van \($live | length)" end) +
+       "</span></div>",
+       "<div class=\"box\">Bereikbaar voor kopers<br><span class=\"big " +
+         (if $me.reachable and $me.quote_requests_10min >= 5 then "ok\">ja" elif $me.onion_state == "Bootstrapping" then "\">start op"
+          elif $me.reachable then "\">waarschijnlijk" else "bad\">nee" end) +
+       "</span><br>Tor: \($me.onion_state | @html), \($me.quote_requests_10min) prijsverzoeken in 10 min</div>"
+     end),
+    "<table><tr><th>#</th><th>Prijs BTC/XMR</th><th>Min BTC</th><th>Max BTC</th><th class=\"p\">Peer-ID</th></tr>",
+    (.sellers | to_entries[] | .key as $i | .value
+     | "<tr class=\"\(if .me then "me" elif stock then "" else "none" end)\"><td>\($i + 1)</td><td>\(.price_sat | btc)</td>" +
+       "<td>\(if stock then (.min_quantity_sat | btc) else "-" end)</td>" +
+       "<td>\(if stock then (.max_quantity_sat | btc) else "geen voorraad" end)</td>" +
+       "<td class=\"p\">\(.peer_id | @html)\(if .me then " &larr; JIJ" else "" end)</td></tr>"),
+    "</table><p style=\"color:#777\">Prijzen van 0 en onrealistisch hoge prijzen zijn weggelaten. ",
+    "Je eigen regel komt rechtstreeks van je ASB. Pagina ververst zich elke minuut; nieuwe gegevens elke 10 minuten.</p>",
+    "</body></html>"
+' "$OFFERS_DIR/offers.json" >"$OFFERS_DIR/index.html.tmp" && mv -f -- "$OFFERS_DIR/index.html.tmp" "$OFFERS_DIR/index.html"
+
+echo "Bijgewerkt: $OFFERS_DIR/index.html"

@@ -26,7 +26,7 @@ All paths can be changed with environment variables. See the top of `vault-init.
 sudo apt install -y gocryptfs
 cd /path/to/eigenwallet-java-client
 mkdir -p ~/bin && install -m 700 deploy/eigenwallet-unlock deploy/eigenwallet-lock deploy/asb-rpc \
-  deploy/asb-login deploy/market-offers deploy/vault-backup.sh deploy/tor-refresh ~/bin/
+  deploy/asb-login deploy/market-offers deploy/vault-backup.sh deploy/tor-refresh deploy/offers-page ~/bin/
 grep -q 'HOME/bin' ~/.bashrc || echo 'export PATH="$HOME/bin:$PATH"' >> ~/.bashrc   # then open a new terminal
 
 # Stop the ASB and any swap CLI first, then choose:
@@ -133,6 +133,22 @@ market-offers 60
 ```
 
 Lists every maker that takers can see, cheapest first, with `<== JIJ` behind your own ASB. If your ASB is missing, it says so. It uses the patched swap CLI over Tor (like the eigenwallet app), so the vault must be unlocked. Messages are in Dutch.
+
+## All offers on one page: `offers-page`
+
+Writes `~/eigenwallet-mainnet/offers/index.html` (and `offers.json`): every maker with price and limits, cheapest first, with your own ASB in it and whether takers can reach it. Your own row comes straight from your ASB over RPC, because a search from the same machine often does not find it. Open the page in a browser (`file:///home/<you>/eigenwallet-mainnet/offers/index.html`); it reloads itself every minute. Messages are in Dutch.
+
+Every 10 minutes, automatically:
+
+```bash
+# the RPC password in a file inside the vault, so the timer can read it only while the vault is unlocked
+( umask 077; read -r -s -p "RPC password: " pw; echo; printf '%s\n' "$pw" > ~/eigenwallet-vault/rpc-password )
+cp deploy/offers-page.service deploy/offers-page.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now offers-page.timer
+```
+
+With the vault locked the page says so. While a purchase (`buy-xmr`) runs, a round is skipped, because two swap CLIs must not use the same data at the same time. Whoever can read files as your user while the vault is unlocked can also read that password file; the same holds for the keys in the vault.
 
 ## Calling the ASB RPC from the terminal: `asb-rpc`
 

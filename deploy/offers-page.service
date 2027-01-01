@@ -1,0 +1,10 @@
+[Unit]
+Description=Overview of all XMR offers (offers-page)
+
+[Service]
+Type=oneshot
+# The RPC password in a file inside the vault (readable only while the vault is unlocked); without it the
+# page lacks your own row.
+Environment=ASB_RPC_PASSWORD_FILE=%h/eigenwallet-vault/rpc-password
+ExecStart=%h/bin/offers-page
+Nice=10

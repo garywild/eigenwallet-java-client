@@ -94,6 +94,8 @@ if [ -n "$MY_PEER_ID" ] && ! jq -e --arg me "$MY_PEER_ID" '.sellers | any(.peer_
   echo "  Prijsverzoeken laatste 10 minuten:  ${quotes:-0}"
   if [[ "$onion" == *"bereikbaar: true"* ]] && [ "${quotes:-0}" -ge 5 ]; then
     echo "✓ Kopers bereiken je ASB: hij is voor hen zichtbaar."
+  elif [[ "$onion" == Bootstrapping* ]]; then
+    echo "… De onion-dienst start nog op (na een herstart van de ASB). Kijk over 5-10 minuten opnieuw."
   elif [[ "$onion" == *"bereikbaar: false"* ]]; then
     echo "✗ Je onion-dienst is onbereikbaar: niemand kan je ASB vinden. Probeer: tor-refresh"
   else
