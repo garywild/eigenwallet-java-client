@@ -51,6 +51,8 @@ public final class FixedPriceFeed implements AutoCloseable {
     private volatile BigDecimal price;
     private volatile String pauseReason;
     private final AtomicLong requests = new AtomicLong();
+    private volatile List<String[]> extraRows = List.of();
+    private volatile String extraTitle;
     private volatile Instant lastRequest;
 
     private FixedPriceFeed(HttpServer server, int port, BigDecimal price, String pauseReason) {
@@ -140,6 +142,15 @@ public final class FixedPriceFeed implements AutoCloseable {
         return pauseReason;
     }
 
+    /**
+     * Extra rows for the status page at {@code http://127.0.0.1:<port>/}: label and value pairs, shown in order
+     * under {@code title}. Values are shown as text (HTML is escaped). Replace them whenever they change.
+     */
+    public void setStatus(String title, List<String[]> rows) {
+        this.extraTitle = title;
+        this.extraRows = List.copyOf(rows);
+    }
+
     /** Price requests by the ASB so far. */
     public long getRequests() {
         return requests.get();
@@ -187,14 +198,27 @@ public final class FixedPriceFeed implements AutoCloseable {
                 : "actief";
         String html = "<!DOCTYPE html><html lang=\"nl\"><head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" "
                 + "content=\"10\"><title>Vaste prijs</title><style>body{font-family:sans-serif;margin:2em;}"
-                + "td{padding:4px 12px 4px 0}</style></head><body><h1>Vaste prijs voor de ASB</h1><table>"
+                + "td{padding:4px 12px 4px 0;vertical-align:top}h2{margin-top:1.5em}</style></head><body><h1>Vaste prijs voor de ASB</h1><table>"
                 + "<tr><td>Prijs</td><td><b>" + (p == null ? "-" : p.toPlainString()) + " BTC per XMR</b></td></tr>"
                 + "<tr><td>Status</td><td>" + state + "</td></tr>"
                 + "<tr><td>Laatste vraag van de ASB</td><td>" + (last == null ? "nog niet" : java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
                         .withZone(java.time.ZoneId.systemDefault()).format(last)) + "</td></tr>"
                 + "<tr><td>Vragen sinds start</td><td>" + requests.get() + "</td></tr>"
-                + "<tr><td>Koersadres</td><td>" + url() + "</td></tr></table></body></html>";
+                + "<tr><td>Koersadres</td><td>" + url() + "</td></tr></table>" + extraHtml() + "</body></html>";
         send(ex, "text/html; charset=utf-8", html);
+    }
+
+    private String extraHtml() {
+        List<String[]> rows = extraRows;
+        if (rows.isEmpty()) {
+            return "";
+        }
+        StringBuilder b = new StringBuilder("<h2>" + escape(extraTitle == null ? "Status" : extraTitle) + "</h2><table>");
+        for (String[] r : rows) {
+            b.append("<tr><td>").append(escape(r.length > 0 ? r[0] : "")).append("</td><td>")
+                    .append(escape(r.length > 1 ? r[1] : "")).append("</td></tr>");
+        }
+        return b.append("</table>").toString();
     }
 
     private static String error(String code, String message) {

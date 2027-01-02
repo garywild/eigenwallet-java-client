@@ -38,6 +38,10 @@ class FixedPriceFeedTest {
             assertTrue(get(feed.url()).contains("bad-request"));
             assertTrue(get("http://127.0.0.1:" + feed.port() + "/").contains("0.00814 BTC per XMR"));
 
+            feed.setStatus("Order", java.util.List.<String[]>of(new String[]{"Per swap", "minimaal 4.9 XMR <b>"}));
+            String page = get("http://127.0.0.1:" + feed.port() + "/");
+            assertTrue(page.contains("minimaal 4.9 XMR &lt;b&gt;") && page.contains("<h2>Order</h2>"), page);
+
             feed.setPrice(new BigDecimal("0.0082"));
             assertTrue(get(feed.url() + "?symbol=xmrusdt").contains("[0.0082,1]"));
         }
