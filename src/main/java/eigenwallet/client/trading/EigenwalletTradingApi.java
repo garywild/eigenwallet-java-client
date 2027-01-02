@@ -461,6 +461,26 @@ public class EigenwalletTradingApi implements AutoCloseable {
      * Cancels an open order: the ASB stops quoting (max swap size 0) and is restarted. Swaps that had already
      * started keep running and are still counted in the order's fills.
      */
+    /**
+     * Changes the smallest swap of an open sell order, for example to keep fees below a percentage when Bitcoin
+     * fees rise. Restarts the ASB only if its swap sizes change. Swaps that already started are not affected.
+     * A minimum above the order's largest swap is capped to it.
+     */
+    public synchronized Order setMinSwap(UUID orderId, BigDecimal minSwapBtc) {
+        requireMaker();
+        requirePositive(minSwapBtc, "minSwapBtc");
+        Order order = store.get(orderId).orElseThrow(() -> new IllegalArgumentException("Unknown order " + orderId));
+        if (order.getSide() != OrderSide.SELL_XMR || !order.isOpen()) {
+            throw new IllegalStateException("Only an open sell order has a minimum swap: " + order);
+        }
+        order.setMinSwapSats(Math.min(Units.btcToSats(minSwapBtc.setScale(8, RoundingMode.UP)), order.getMaxSwapSats()));
+        save(order);
+        if (order.getStatus() == OrderStatus.OPEN) {
+            applyQuote(order, false);
+        }
+        return order;
+    }
+
     public synchronized Order cancel(UUID orderId) {
         Order order = store.get(orderId).orElseThrow(() -> new IllegalArgumentException("Unknown order " + orderId));
         if (!order.isOpen()) {

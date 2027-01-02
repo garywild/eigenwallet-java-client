@@ -403,4 +403,25 @@ class EigenwalletTradingApiTest {
             assertTrue(feed.isPaused());
         }
     }
+
+    @Test
+    void minimumSwapCanBeRaisedAndLowered() throws Exception {
+        try (eigenwallet.client.FixedPriceFeed feed = eigenwallet.client.FixedPriceFeed.start(bd("0.5"), 0)) {
+            api.withFixedPrice(feed);
+            asb.referencePrice = bd("0.0042");
+            Order order = api.sellXmrExact(bd("2"), bd("0.0042"), bd("0.001"), bd("0.0084"));
+            assertEquals(1, asb.restarts);
+
+            api.setMinSwap(order.getId(), bd("0.004"));
+            assertNum("0.004", asb.loaded().minBuyBtc());
+            assertEquals(2, asb.restarts);
+
+            api.setMinSwap(order.getId(), bd("0.004"));       // unchanged: no restart
+            assertEquals(2, asb.restarts);
+
+            api.setMinSwap(order.getId(), bd("1"));           // above the largest swap: capped
+            assertNum("0.0084", asb.loaded().minBuyBtc());
+            assertEquals(3, asb.restarts);
+        }
+    }
 }
